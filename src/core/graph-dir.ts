@@ -40,15 +40,24 @@ export function assertValidGraphName(name: string): void {
   }
 }
 
+// Windows 上逐图 access 探测成本较高。与 existsSync 一样，不可访问时视为未命中。
+function hasGraphFile(dir: string): boolean {
+  try {
+    return fs.statSync(path.join(dir, GRAPH_FILE), { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
 /** 列出工作区全部图名（旧布局根级 graph.yaml → ["default"]；多图布局 → 含 graph.yaml 的一级子目录） */
 export function listGraphNames(wsRoot: string): string[] {
   const dg = dotGraph(wsRoot);
   if (!fs.existsSync(dg)) return [];
-  if (fs.existsSync(path.join(dg, GRAPH_FILE))) return ["default"]; // 旧布局原地
+  if (hasGraphFile(dg)) return ["default"]; // 旧布局原地
   const names: string[] = [];
   for (const e of fs.readdirSync(dg, { withFileTypes: true })) {
     if (!e.isDirectory() || e.name.startsWith(".")) continue; // .trash 等系统目录
-    if (fs.existsSync(path.join(dg, e.name, GRAPH_FILE))) names.push(e.name);
+    if (hasGraphFile(path.join(dg, e.name))) names.push(e.name);
   }
   return names.sort();
 }
@@ -175,11 +184,11 @@ export function resolveGraphDir(
   const name = opts.name || opts.env || opts.processActive || readWorkspaceDefault(wsRoot);
   if (name) {
     assertValidGraphName(name);
-    if (name === "default" && fs.existsSync(path.join(root, GRAPH_FILE))) {
+    if (name === "default" && hasGraphFile(root)) {
       return { dir: root, name, source };
     }
     const dir = path.join(root, name);
-    if (fs.existsSync(path.join(dir, GRAPH_FILE))) return { dir, name, source };
+    if (hasGraphFile(dir)) return { dir, name, source };
 
     const names = listGraphNames(wsRoot);
     const hint = didYouMean(name, names);
@@ -190,9 +199,9 @@ export function resolveGraphDir(
     );
   }
   // 兜底 default（旧布局原地 / .graph/default/ / 唯一图 / 未初始化）
-  if (fs.existsSync(path.join(root, GRAPH_FILE))) return { dir: root, name: "default", source: "default" };
+  if (hasGraphFile(root)) return { dir: root, name: "default", source: "default" };
   const dd = path.join(root, "default");
-  if (fs.existsSync(path.join(dd, GRAPH_FILE))) return { dir: dd, name: "default", source: "default" };
+  if (hasGraphFile(dd)) return { dir: dd, name: "default", source: "default" };
   const names = listGraphNames(wsRoot);
   if (names.length === 1) return resolveSingleGraph(wsRoot, names[0]);
   if (names.length > 1) {
@@ -226,7 +235,7 @@ export function withGraphDirTarget<T>(rootDir: string, targetDir: string, fn: ()
  * 全库路径归一化点：graph.yaml 在 p → p 已是图目录；p 含 .graph/ → 降入解析后的图目录
  * （旧布局 = .graph/ 原地，多图 = active/唯一图）；都没有 → 返回 p/.graph（未初始化，
  * 调用方报既有错误；写入方在此创建 = 旧布局位置，天然兼容）。
- * arch-c2：解析结果进程内 memo 化（键 = 绝对化 p），命中时免 readdir + 逐图 existsSync；
+ * arch-c2：解析结果进程内 memo 化（键 = 绝对化 p），命中时免 readdir + 逐图探测；
  * 探测与写路径显式失效保证语义不变（同 cwd 同结果，见上方 memo 说明）。
  */
 export function toGraphDir(rootDir: string): string {
@@ -235,7 +244,7 @@ export function toGraphDir(rootDir: string): string {
   // 调用方已明确传入旧布局的 .graph 图目录时，即使 graph.yaml 尚未创建，
   // 也不能再拼成 .graph/.graph（写入口会先建目录再发布 graph.yaml）。
   if (path.basename(path.resolve(rootDir)) === GRAPH_DIR) return rootDir;
-  if (fs.existsSync(path.join(rootDir, GRAPH_FILE))) return rootDir;
+  if (hasGraphFile(rootDir)) return rootDir;
   const dg = path.join(rootDir, GRAPH_DIR);
   let dgStat: fs.Stats | null = null;
   try {
@@ -247,21 +256,20 @@ export function toGraphDir(rootDir: string): string {
     graphDirMemo.delete(path.resolve(rootDir));
     return dg;
   }
-  // memo 命中探测：布局变化动 .graph 目录 mtime，切默认图动 active 的 mtime/size
-  const active = probeActiveFile(dg);
+  // memo 命中探测：布局变化动 .graph 目录 mtime，active 很小，直接核对内容以识别回拨时间的手编切换
+  const active = readWorkspaceDefault(rootDir);
   const key = path.resolve(rootDir);
   const memo = graphDirMemo.get(key);
   if (
     memo !== undefined &&
     memo.dgMtimeMs === dgStat.mtimeMs &&
-    memo.activeMtimeMs === (active !== null ? active.mtimeMs : null) &&
-    memo.activeSize === (active !== null ? active.size : null)
+    memo.active === active
   ) {
     graphDirMemoHits++;
     return memo.resolved;
   }
   let resolved: string;
-  if (fs.existsSync(path.join(dg, GRAPH_FILE))) {
+  if (hasGraphFile(dg)) {
     resolved = dg;
   } else {
     try {
@@ -273,8 +281,7 @@ export function toGraphDir(rootDir: string): string {
   graphDirMemo.set(key, {
     resolved,
     dgMtimeMs: dgStat.mtimeMs,
-    activeMtimeMs: active !== null ? active.mtimeMs : null,
-    activeSize: active !== null ? active.size : null,
+    active,
   });
   return resolved;
 }
@@ -289,21 +296,18 @@ export function workspaceOf(dir: string): string {
 // ── 路径解析 memo（arch-c2：10k 节点读路径的重复目录 I/O 减负）──
 // toGraphDir 是全库读路径的咽喉（parser.nodeFilePath/edgeFilePath 每个实体文件、
 // index-service 的新鲜度校验都要过这里）；多图布局下每次解析 = readdir + 逐图
-// existsSync + 读 active，10k 节点全量构建会把这套目录 I/O 重复上万次。
+// 逐图探测 + 读 active，10k 节点全量构建会把这套目录 I/O 重复上万次。
 // 设计：
 //   - 进程内 memo，键 = path.resolve(rootDir)——键含绝对路径，天然不跨 cwd 污染；
 //     不落盘、不跨进程（同 fix_index_cache 的进程内缓存边界）；
-//   - 命中探测 = stat(.graph 目录) + stat(.graph/active)：目录 mtime 对"子项增删/
-//     改名"敏感（建图/删图/迁移/改名必变），active 的 mtime+size 对"切换默认图"
-//     敏感——两个廉价 syscall 替代 readdir + N×existsSync，语义不变（同 cwd 同结果）；
+//   - 命中探测核对 .graph 目录与 active 实际图名，免去枚举兄弟图。
 //   - 写路径原语（writeWorkspaceDefault/createGraph/trashGraph/migrateLegacyLayout）
 //     落盘后显式清 memo——确定性失效，不与文件系统时钟粒度赌运气（同
 //     fix_index_cache 的主动失效思路）。
 interface GraphDirMemoEntry {
   resolved: string;
   dgMtimeMs: number;
-  activeMtimeMs: number | null;
-  activeSize: number | null;
+  active: string | null;
 }
 
 const graphDirMemo = new Map<string, GraphDirMemoEntry>();
@@ -322,15 +326,6 @@ export function graphDirMemoStats(): { hits: number; size: number } {
 
 function clearGraphDirMemo(): void {
   graphDirMemo.clear();
-}
-
-function probeActiveFile(dg: string): { mtimeMs: number; size: number } | null {
-  try {
-    const st = fs.statSync(path.join(dg, ACTIVE_FILE));
-    return { mtimeMs: st.mtimeMs, size: st.size };
-  } catch {
-    return null; // active 不存在（兜底解析/未指定）也参与 memo 键
-  }
 }
 
 /** 工作区级迁移互斥锁 id（与各图自身锁空间隔离，锁文件在 .graph/.locks/） */

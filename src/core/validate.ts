@@ -11,7 +11,7 @@ import { validateDomainRules } from "./domain.js";
 import { lintNodeWording } from "./style-lint.js";
 import { fogWarnings, readClassNudge, fogGraduationNudge } from "./fog.js";
 import { aggregateCheckpointStatus } from "./state-machine.js";
-import { buildGraphIndex, type GraphIndex } from "./index-service.js";
+import { readGraphView, type GraphIndex } from "./index-service.js";
 import {
   loadNodeFile,
   loadEdgeFile,
@@ -81,17 +81,23 @@ export function validateGraphDir(rootDir: string): GraphValidateResult {
 
   // 1. 检查图根文件 + 入口/出口骨架
   let graph: GraphSchema;
+  let cachedIndex: GraphIndex | null = null;
   try {
-    graph = readGraph(rootDir);
-  } catch (e: any) {
-    if (isWorkspaceNotInitialized(e)) {
-      errors.push("无法读取 graph.yaml，图未初始化");
-    } else if (e instanceof SchemaValidationError) {
-      errors.push(`${e.file}: ${e.message}`);
-    } else {
-      errors.push(`无法读取 graph.yaml: ${e.message}`);
+    ({ graph, index: cachedIndex } = readGraphView(rootDir, true));
+  } catch {
+    // 索引因损坏实体无法构建时，回到逐文件诊断，保留所有错误和阶段信息。
+    try {
+      graph = readGraph(rootDir);
+    } catch (e: any) {
+      if (isWorkspaceNotInitialized(e)) {
+        errors.push("无法读取 graph.yaml，图未初始化");
+      } else if (e instanceof SchemaValidationError) {
+        errors.push(`${e.file}: ${e.message}`);
+      } else {
+        errors.push(`无法读取 graph.yaml: ${e.message}`);
+      }
+      return result(errors, warnings, 0, 0, "graph", false, false, []);
     }
-    return result(errors, warnings, 0, 0, "graph", false, false, []);
   }
   if (!graph.entry.description) {
     warnings.push("图入口(entry)描述为空");
@@ -108,20 +114,12 @@ export function validateGraphDir(rootDir: string): GraphValidateResult {
   // 2. 检查节点（逐文件读取 + schema 校验，单文件损坏不中断其余）
   let nodeFiles: string[];
   try {
-    nodeFiles = listNodeFileNames(rootDir);
+    nodeFiles = cachedIndex ? cachedIndex.nodes.map((n) => `${n.id}.yaml`) : listNodeFileNames(rootDir);
   } catch (e: any) {
     errors.push(`无法读取 nodes/ 目录: ${e.message}`);
     return result(errors, warnings, 0, 0, "nodes", false, false, []);
   }
-  // 有效且来源未变化的索引已经过同一 schema 解析，可直接复用于热路径；索引构建
-  // 失败时仍走逐文件诊断，保留 validate 对多个损坏文件一次收集完整 issues 的契约。
-  let cachedIndex: GraphIndex | null = null;
-  try {
-    cachedIndex = buildGraphIndex(rootDir, { useCache: true });
-  } catch {
-    /* 下方逐文件路径负责给出精确错误 */
-  }
-  const nodes: NodeSchema[] = cachedIndex ? [...cachedIndex.nodes] : [];
+  const nodes: NodeSchema[] = cachedIndex?.nodes ?? [];
   if (cachedIndex === null) {
     for (const f of nodeFiles) {
       const r = loadNodeFile(rootDir, f);
@@ -179,12 +177,12 @@ export function validateGraphDir(rootDir: string): GraphValidateResult {
   // 3. 检查边（逐文件读取 + schema 校验 + 幽灵端点）
   let edgeFiles: string[];
   try {
-    edgeFiles = listEdgeFileNames(rootDir);
+    edgeFiles = cachedIndex ? cachedIndex.edges.map((e) => `${e.id}.yaml`) : listEdgeFileNames(rootDir);
   } catch (e: any) {
     errors.push(`无法读取 edges/ 目录: ${e.message}`);
     return result(errors, warnings, nodes.length, 0, "edges", false, false, checkpoint_summaries);
   }
-  const edges: EdgeSchema[] = cachedIndex ? [...cachedIndex.edges] : [];
+  const edges: EdgeSchema[] = cachedIndex?.edges ?? [];
   if (cachedIndex === null) {
     for (const f of edgeFiles) {
       const r = loadEdgeFile(rootDir, f);
@@ -261,46 +259,31 @@ export function validateGraphDir(rootDir: string): GraphValidateResult {
   }
 
   // 6. 引用完整性（双向）
-  const edgeFileIds = new Set(edges.map((e) => e.id));
-  for (const n of graph.nodes) {
-    const nid = n.file.replace(/^nodes\//, "").replace(/\.yaml$/, "");
-    if (!nodeIds.has(nid)) {
-      warnings.push(`graph.yaml 引用了不存在的节点文件: ${n.file}`);
+  const refNodes = new Set<string>();
+  const refEdges = new Set<string>();
+  const edgeIds = new Set(edges.map((e) => e.id));
+  for (const { file } of graph.nodes ?? []) {
+    const id = file.replace(/^nodes\//, "").replace(/\.yaml$/, "");
+    refNodes.add(id);
+    if (!nodeIds.has(id)) warnings.push(`graph.yaml 引用了不存在的节点文件: ${file}`);
+  }
+  for (const { file } of graph.edges ?? []) {
+    const id = file.replace(/^edges\//, "").replace(/\.yaml$/, "");
+    refEdges.add(id);
+    if (!edgeIds.has(id)) warnings.push(`graph.yaml 引用了不存在的边文件: ${file}`);
+  }
+  // 反向检查也包含索引失败时未通过 schema 校验的文件。
+  function checkUnlisted(files: string[], refs: Set<string>, folder: string, kind: string) {
+    for (const file of files) {
+      if (!refs.has(file.slice(0, -5))) {
+        warnings.push(
+          `graph.yaml 未引用已存在的${kind}文件: ${folder}/${file}（引用列表与目录漂移，请检查 graph.yaml 补回引用；MCP 通道可用 graph_rebuild 重建引用自愈）`,
+        );
+      }
     }
   }
-  for (const e of graph.edges) {
-    const eid = e.file.replace(/^edges\//, "").replace(/\.yaml$/, "");
-    if (!edgeFileIds.has(eid)) {
-      warnings.push(`graph.yaml 引用了不存在的边文件: ${e.file}`);
-    }
-  }
-  // S2-6：反方向——文件存在但 graph.yaml 未引用（丢引用竞态 S1-4、半重置 S1-10
-  // 产生的正是这个方向的漂移，此前完全不可见）。
-  // arch-c3b 定稿（单源正文，渠道只加前缀不改写）：CLI 原文案为主语对偶句式；
-  // 补救提示并收两通道事实——CLI 的 graph rebuild 只重建 index/ 不改 refs，
-  // 故"重建引用"入口明确标注 MCP 通道（graph_rebuild），CLI 侧手工补回引用。
-  const refNodeIds = new Set(
-    graph.nodes.map((n) => n.file.replace(/^nodes\//, "").replace(/\.yaml$/, "")),
-  );
-  for (const f of nodeFiles) {
-    const id = f.replace(/\.yaml$/, "");
-    if (!refNodeIds.has(id)) {
-      warnings.push(
-        `graph.yaml 未引用已存在的节点文件: nodes/${f}（引用列表与目录漂移，请检查 graph.yaml 补回引用；MCP 通道可用 graph_rebuild 重建引用自愈）`,
-      );
-    }
-  }
-  const refEdgeIds = new Set(
-    graph.edges.map((e) => e.file.replace(/^edges\//, "").replace(/\.yaml$/, "")),
-  );
-  for (const f of edgeFiles) {
-    const id = f.replace(/\.yaml$/, "");
-    if (!refEdgeIds.has(id)) {
-      warnings.push(
-        `graph.yaml 未引用已存在的边文件: edges/${f}（引用列表与目录漂移，请检查 graph.yaml 补回引用；MCP 通道可用 graph_rebuild 重建引用自愈）`,
-      );
-    }
-  }
+  checkUnlisted(nodeFiles, refNodes, "nodes", "节点");
+  checkUnlisted(edgeFiles, refEdges, "edges", "边");
 
   return result(
     errors,

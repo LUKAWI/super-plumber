@@ -75,6 +75,27 @@ describe("f12 MCP 服务层完善", () => {
     expect(idx.edges).toHaveLength(2);
   });
 
+  it("CLI 与 MCP 批读保留顺序、重复 ID、门禁以及各自的空邻居约定", async () => {
+    const cli = path.resolve("dist/cli/index.js");
+    const query = (id: string, also?: string[]) => client.callTool({
+      name: "graph_get_node", arguments: { id, also, include_neighbors: "up" },
+    });
+    const batch = parseBody(await query("b", ["a", "b"]));
+    expect(batch.graph).toBe("t");
+    expect(batch.items.map((x: any) => x.node.id)).toEqual(["b", "a", "b"]);
+    expect(batch.items[0].ready_gate.unmet).toEqual([{ id: "a", status: "pending", edgeType: "depends_on" }]);
+    expect(batch.items[1].neighbors_up).toEqual([]);
+    const { graph, ...single } = parseBody(await query("b"));
+    expect(batch.items[0]).toEqual(single);
+    const cliBatch = JSON.parse(execSync(`node "${cli}" get-node -i b --also a,b --neighbors up --json`, {
+      cwd: tmpDir, encoding: "utf8",
+    }));
+    expect(cliBatch.items[0]).toEqual(single);
+    expect(cliBatch.items[1]).not.toHaveProperty("neighbors_up");
+    expect(cliBatch.items[2]).toEqual(single);
+    expect((await query("b", ["missing"])).isError).toBe(true);
+  });
+
   it("SL-04 S2-8 graph_search 行为等价（走索引缓存后过滤语义不变）", async () => {
     const r = parseBody(
       await client.callTool({

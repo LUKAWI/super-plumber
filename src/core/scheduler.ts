@@ -33,7 +33,7 @@ import {
   type GoverningAdrsResult,
 } from "./domain.js";
 import { readClassNudge, fogGraduationNudge } from "./fog.js";
-import { buildGraphIndex } from "./index-service.js";
+import { buildGraphIndex, readGraphView } from "./index-service.js";
 
 // DEC-1（g080-approve-core）：review_flag 注入面（core 侧）。
 // 图级判定一次：图无明确 approved review 凭据 → ready_eligible 条目附 review_flag
@@ -245,7 +245,7 @@ export function readSchedule(rootDir: string, opts: Parameters<typeof computeNex
       ? staleMs
       : staleMs * (opts.humanStaleMultiplier ?? HUMAN_STALE_MULTIPLIER);
   const now = opts.clock ? opts.clock() : Date.now();
-  const index = buildGraphIndex(rootDir, { useCache: true });
+  const { graph, index } = readGraphView(rootDir);
   const { nodes, edges, gateReverseAdj } = index;
   // F09（adr_0017）：出向 fallback 边索引（纯读面）——死节点标注替代路线用。
   // 目标节点在 nodes 里找不到（幽灵端点，归 validate 报错）→ 跳过该条
@@ -283,7 +283,6 @@ export function readSchedule(rootDir: string, opts: Parameters<typeof computeNex
   const workflowNodes = nodes.filter((n) => !isKnowledgeType(n.type));
   const adrFlags = adrFlagsFor(nodes, edges);
   // DEC-1：review_flag 图级判定一次——无 review 凭据的图，ready_eligible 条目统一注入
-  const graph = readOptionalGraph(rootDir);
   const review = reviewFlag(graph);
 
   const summary = {
@@ -384,7 +383,7 @@ export function readSchedule(rootDir: string, opts: Parameters<typeof computeNex
   readyEligible.sort(bySched);
 
   // F04：雾区概要随调度结果透出（与 review_flag 同源读法，零门禁）
-  const fog = graph?.fog;
+  const fog = graph?.fog && structuredClone(graph.fog);
   // v091：雾/档矛盾 nudge 随调度结果透出（core/fog.ts 单源派生，零门禁）
   const classNudge = optionalClassNudge(rootDir, graph);
   // IL-025：雾可毕业 nudge——已点火研究票全部 passed 时提示毕业留痕（零门禁）。

@@ -18,7 +18,7 @@ export * from "./domain.js";
 export * from "./style-lint.js";
 export * from "./eventlog.js";
 export * from "./docs-export.js";
-export * from "./index-service.js";
+export { invalidateIndex, persistGraphIndex, type IndexSourceStamp } from "./index-service.js";
 // arch-c2：调度决策与旗标装配单源（自 index-service 分家；符号集与其不相交，
 // 桶文件可同时 re-export 两个模块而不撞名）
 export * from "./scheduler.js";

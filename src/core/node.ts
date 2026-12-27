@@ -7,33 +7,30 @@ import {
   type Checkpoint,
   type Contract,
   GATE_EDGE_TYPES,
+  isKnowledgeType,
 } from "./types.js";
 import {
   readNode,
   writeNode,
-  writeNodeCore,
+  createEntityLocked,
   nodeFilePath,
-  addGraphRefLocked,
-  ensureGraphDir,
   withGraphLock,
 } from "./graph-io.js";
-import { transition } from "./state-machine.js";
+import { transition, allowedTransitionsFor, aggregateCheckpointStatus } from "./state-machine.js";
 import { withLockSync } from "./lock.js";
 import {
   assertCheckpointTransition,
   CHECKPOINT_STATUSES,
 } from "./checkpoint.js";
-import { listNodeFileNames } from "./schema.js";
-import { assertValidEntityId } from "./schema.js";
-import { buildGraphIndex } from "./index-service.js";
-import { governingAdrsFor } from "./domain.js";
+import { listNodeFileNames, assertValidEntityId } from "./schema.js";
+import { buildGraphIndex, type GraphIndex } from "./index-service.js";
+import { governingAdrsFor, buildAdrLookup, adrFlagsFor, requiresHuman } from "./domain.js";
 import { appendEvent } from "./eventlog.js";
 import { withGraphAmend } from "./amend.js";
 // arch-c1（C1）：NODE_NOT_FOUND / 门禁 / 非法转换 / 接替者缺失落机器可读 code
 import { ErrorCode, GraphError, nodeNotFound } from "./errors.js";
 import * as fs from "node:fs";
 import { toGraphDir } from "./graph-dir.js";
-import { invalidateIndex } from "./index-service.js";
 
 export { GATE_EDGE_TYPES } from "./types.js";
 
@@ -96,27 +93,7 @@ export function createNode(
           ...(params.checkpoints ? { checkpoints: params.checkpoints } : {}),
         };
         return withGraphLock(graphDir, () => {
-          // 与直接 graph-io 写入并发时仍在图锁内复查，避免覆盖同名实体。
-          if (fs.existsSync(nodeFilePath(graphDir, params.id))) {
-            throw new Error(`Node ${params.id} already exists`);
-          }
-          ensureGraphDir(graphDir);
-          let entityWritten = false;
-          try {
-            writeNodeCore(graphDir, node);
-            entityWritten = true;
-            if (opts.syncRef !== false) addGraphRefLocked(graphDir, "node", node.id);
-          } catch (error) {
-            if (entityWritten) {
-              try {
-                fs.rmSync(nodeFilePath(graphDir, node.id), { force: true });
-                invalidateIndex(graphDir);
-              } catch {
-                /* best-effort compensation */
-              }
-            }
-            throw error;
-          }
+          createEntityLocked(graphDir, node, opts.syncRef);
           appendEvent(graphDir, {
             actor: opts.actor ?? "unknown",
             kind: "node_created",
@@ -177,33 +154,85 @@ export interface GateResult {
 export function checkReadyGate(rootDir: string, nodeId: string): GateResult {
   const graphDir = toGraphDir(rootDir);
   const index = buildGraphIndex(graphDir, { useCache: true });
-  const sources = index.gateReverseAdj.get(nodeId) ?? [];
-  if (sources.length === 0) return { ok: true, unmet: [] };
+  // 真正的状态迁移仍直读前驱，不能复用先前的只读查询结果。
+  return gateFor(index, nodeId, (id) => {
+    try { return getNode(graphDir, id).status; }
+    catch { return "missing"; }
+  });
+}
 
-  // 前驱状态直读文件：不信任缓存内容（跨进程写入下保持门禁精确性）
+function gateFor(
+  index: GraphIndex,
+  id: string,
+  statusOf: (id: string) => string,
+  types?: Map<string, string>,
+): GateResult {
   const unmet: GateUnmet[] = [];
-  for (const src of sources) {
-    let status: string;
-    try {
-      status = getNode(graphDir, src).status;
-    } catch {
-      status = "missing";
+  for (const src of index.gateReverseAdj.get(id) ?? []) {
+    const status = statusOf(src);
+    if (status !== NodeStatus.Passed) {
+      unmet.push({ id: src, status, edgeType: types?.get(src) ?? "gate" });
     }
-    if (status !== NodeStatus.Passed) unmet.push({ id: src, status, edgeType: "gate" });
   }
-  if (unmet.length) {
-    // 仅错误路径扫一次边；平行门控边沿用文件顺序中的首条。
-    const pending = new Map(unmet.map((entry) => [entry.id, entry]));
-    for (const e of index.edges) {
-      if (e.target !== nodeId || !GATE_EDGE_TYPES.includes(e.type)) continue;
-      const entry = pending.get(e.source);
-      if (!entry) continue;
-      entry.edgeType = e.type;
-      pending.delete(e.source);
-      if (!pending.size) break;
-    }
+  if (!types && unmet.length) {
+    const first = gateTypes(index.edges, [id]).get(id);
+    for (const entry of unmet) entry.edgeType = first?.get(entry.id) ?? "gate";
   }
   return { ok: unmet.length === 0, unmet };
+}
+
+// 平行门控边沿用文件顺序中的首条。批读只遍历一次边集。
+function gateTypes(edges: GraphIndex["edges"], ids: readonly string[]) {
+  const targets = new Set(ids);
+  const types = new Map<string, Map<string, string>>();
+  for (const e of edges) {
+    if (!targets.has(e.target) || !GATE_EDGE_TYPES.includes(e.type)) continue;
+    const sources = types.get(e.target) ?? new Map<string, string>();
+    if (!sources.has(e.source)) sources.set(e.source, e.type);
+    types.set(e.target, sources);
+  }
+  return types;
+}
+
+/** 每次调用重新核验源文件。批内按输入顺序复用同一代际的状态、门禁、邻居与 ADR。 */
+export function readNodeDetails(
+  rootDir: string,
+  ids: readonly string[],
+  neighbors = "none",
+  withFlags = false,
+) {
+  if (!ids.length || ids.length > 200) throw new Error("一次可查询 1 到 200 个节点");
+  for (const id of ids) assertValidEntityId("节点", id);
+  const dir = toGraphDir(rootDir);
+  // 单独查看知识顶点无须依赖其余实体是否可解析。
+  const single = ids.length === 1 ? getNode(dir, ids[0]) : undefined;
+  const isolated = single && isKnowledgeType(single.type) && neighbors === "none" && !withFlags;
+  const index = isolated ? undefined : buildGraphIndex(dir, { useCache: true });
+  const nodes = index?.nodes ?? [single!];
+  const edges = index?.edges ?? [];
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const statusOf = (id: string) => byId.get(id)?.status ?? "missing";
+  const compact = (list: string[] = []) => list.map((id) => ({ id, status: statusOf(id) }));
+  const governing = buildAdrLookup(nodes, edges);
+  const flags = withFlags ? adrFlagsFor(nodes, edges) : undefined;
+  const types = gateTypes(edges, ids);
+  return ids.map((id) => {
+    const node = byId.get(id);
+    if (!node) throw nodeNotFound(id);
+    const knowledge = isKnowledgeType(node.type);
+    const gov = knowledge ? undefined : governing(id);
+    return {
+      node: structuredClone(node),
+      allowed_transitions: allowedTransitionsFor(node),
+      checkpoint_aggregate: node.checkpoints?.length ? aggregateCheckpointStatus(node.checkpoints) : null,
+      ...(requiresHuman(node.checkpoints) ? { requires_human: true } : {}),
+      ready_gate: knowledge ? { ok: true, unmet: [] } : gateFor(index!, id, statusOf, types.get(id)),
+      ...(gov && (gov.current.length || gov.superseded.length) ? { governing_adrs: gov } : {}),
+      ...(neighbors === "up" ? { neighbors_up: compact(index?.reverseAdj.get(id)) } : {}),
+      ...(neighbors === "down" ? { neighbors_down: compact(index?.adjacency.get(id)) } : {}),
+      ...(flags?.has(id) ? { adr_flags: flags.get(id) } : {}),
+    };
+  });
 }
 
 export function updateNodeStatus(
@@ -602,12 +631,7 @@ export function createAdr(
           { action: "add-node", target: id, actor: opts.actor },
           () => {
             return withGraphLock(graphDir, () => {
-              if (fs.existsSync(nodeFilePath(graphDir, id))) {
-                throw new Error(`Node ${id} already exists`);
-              }
-              ensureGraphDir(graphDir);
-              writeNodeCore(graphDir, node);
-              addGraphRefLocked(graphDir, "node", id);
+              createEntityLocked(graphDir, node);
               appendEvent(graphDir, {
                 actor: opts.actor ?? "unknown",
                 kind: "adr_created",

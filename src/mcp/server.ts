@@ -21,15 +21,14 @@ import {
   updateExecutionReport,
   updateNodeContent,
   buildNodeUpdates,
-  checkReadyGate,
-  getGoverningAdrs,
+  readNodeDetails,
   reclaimNode,
   listNodes,
   type CreateNodeParams,
   type NodeUpdateParams,
 } from "../core/node.js";
 import { createEdge as createEdgeOp, listEdges } from "../core/edge.js";
-import { readGraph } from "../core/parser.js";
+import { readGraphView } from "../core/index-service.js";
 import { deleteNode, deleteEdge, updateGraph, rebuildGraphRefs, approveGraph, graduateFog } from "../core/parser.js";
 import { withGraphAmend, planAmendNudge } from "../core/amend.js";
 import {
@@ -43,9 +42,6 @@ import {
 // arch-c3a：认领提示包 core 单源组装（arch-c2 落位 scheduler.ts——调度/旗标装配
 // 与索引缓存分家后的新家）
 import { buildClaimNudgePackage } from "../core/scheduler.js";
-// F06（0.9.1 渐进审批）：requires_human 派生标注（get_node 读面透出用）
-import { requiresHuman } from "../core/domain.js";
-import { allowedTransitionsFor, aggregateCheckpointStatus } from "../core/state-machine.js";
 // arch-c3b：validate 编排单源（与 CLI validate 同一入口，渠道只做呈现）
 import { validateGraphDir } from "../core/validate.js";
 import { NODE_ID_RE, GRAPH_CLASSES } from "../core/schema.js";
@@ -489,6 +485,7 @@ server.registerTool(
       "include_neighbors=up/down 追加索引缓存中的邻居紧凑列表，替代局部 graph_traverse。",
     inputSchema: {
       id: z.string().describe("节点 ID"),
+      also: z.array(z.string()).min(1).max(199).optional().describe("同代际追加查询的 ID，按主 ID、追加 ID 顺序返回 items"),
       include_neighbors: z
         .enum(["up", "down", "none"])
         .optional()
@@ -496,47 +493,11 @@ server.registerTool(
         .describe("附加返回拓扑上游(up)/下游(down)相邻节点（紧凑字段）"),
     },
   },
-  async ({ id, include_neighbors }) => {
+  async ({ id, also, include_neighbors }) => {
     const gctx = await resolveGraphCtx();
-    const rootDir = gctx.dir;
-    const node = await hintMissing(gctx, [id], () => getNode(rootDir, id));
-    const result: Record<string, unknown> = {
-      node,
-      allowed_transitions: allowedTransitionsFor(node),
-      checkpoint_aggregate: node.checkpoints?.length
-        ? aggregateCheckpointStatus(node.checkpoints)
-        : null,
-      // F06（0.9.1 渐进审批）：requires_human 派生标注（core/domain.ts 单源；
-      // 仅真值出现，条件缺省同 adr_flags/review_flag）
-      ...(requiresHuman(node.checkpoints) ? { requires_human: true } : {}),
-      ready_gate: isKnowledgeType(node.type)
-        ? { ok: true, unmet: [] }
-        : checkReadyGate(rootDir, node.id),
-      // v0.5：管辖 ADR 指针（知识顶点不适用）
-      ...(isKnowledgeType(node.type)
-        ? {}
-        : (() => {
-            const g = getGoverningAdrs(rootDir, id);
-            return g.current.length > 0 || g.superseded.length > 0
-              ? { governing_adrs: g }
-              : {};
-          })()),
-    };
-    if (include_neighbors !== "none") {
-      const index = buildGraphIndex(rootDir, { useCache: true });
-      const statusOf = new Map(index.nodes.map((n) => [n.id, n.status]));
-      const compact = (ids: string[]) =>
-        ids.map((nid) => ({
-          id: nid,
-          status: statusOf.get(nid) ?? "missing",
-        }));
-      if (include_neighbors === "up") {
-        result.neighbors_up = compact(index.reverseAdj.get(id) ?? []);
-      } else if (include_neighbors === "down") {
-        result.neighbors_down = compact(index.adjacency.get(id) ?? []);
-      }
-    }
-    return jsonGraph(gctx, result);
+    const ids = [id, ...(also ?? [])];
+    const items = await hintMissing(gctx, ids, () => readNodeDetails(gctx.dir, ids, include_neighbors));
+    return jsonGraph(gctx, also ? { items } : items[0]);
   },
 );
 
@@ -559,7 +520,7 @@ server.registerTool(
   async ({ mode, offset, limit }) => {
     const gctx = await resolveGraphCtx();
     const rootDir = gctx.dir;
-    const index = buildGraphIndex(rootDir, { useCache: true });
+    const { index, graph } = readGraphView(rootDir);
     const page = index.nodes.slice(offset, offset + limit);
     const nodes =
       mode === "full"
@@ -591,17 +552,8 @@ server.registerTool(
       offset,
       limit,
       // F04（adr_0007）：雾区/工作类概要随图拓扑透出（图无则缺省；零门禁）
-      ...(() => {
-        try {
-          const g = readGraph(rootDir);
-          return {
-            ...(g.fog !== undefined ? { fog: g.fog } : {}),
-            ...(g.class !== undefined ? { class: g.class } : {}),
-          };
-        } catch {
-          return {};
-        }
-      })(),
+      ...(graph?.fog !== undefined ? { fog: graph.fog } : {}),
+      ...(graph?.class !== undefined ? { class: graph.class } : {}),
       nodes,
       edges,
       adjacency: Object.fromEntries(index.adjacency),

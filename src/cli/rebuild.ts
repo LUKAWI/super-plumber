@@ -13,32 +13,7 @@ import { defineCommand } from "./runner.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-let atomicRebuildWriteCounter = 0;
-
-/** 派生文本与索引一样采用同目录临时文件 + 完整性复读 + 原子替换，避免 watcher
- * 或另一个 rebuild 读到半写入的 topology/meta 文件。graph.json 的代际校验由
- * index-service.persistGraphIndex 负责。 */
-function writeTextAtomically(file: string, content: string): void {
-  const dir = path.dirname(file);
-  fs.mkdirSync(dir, { recursive: true });
-  const temp = path.join(
-    dir,
-    `.${path.basename(file)}.${process.pid}.${++atomicRebuildWriteCounter}.tmp`,
-  );
-  try {
-    fs.writeFileSync(temp, content, { encoding: "utf-8", flag: "wx" });
-    if (fs.readFileSync(temp, "utf-8") !== content) {
-      throw new Error(`rebuild temporary file validation failed: ${file}`);
-    }
-    fs.renameSync(temp, file);
-  } finally {
-    try {
-      fs.unlinkSync(temp);
-    } catch {
-      /* rename 成功后临时路径已不存在 */
-    }
-  }
-}
+import { writeTextAtomic } from "../core/atomic-write.js";
 
 /** S3-4（f15）：DOT label 属性转义——`\` 与 `"` 会破坏 "..." 定界，裸换行会破坏行结构
  * （换行写成 `\n` 两字符字面，Graphviz 识别为节点内换行）。转义顺序：先 `\` 再 `"`。 */
@@ -141,14 +116,14 @@ export const rebuildCommand = defineCommand("rebuild").alias("rb")
       graphMeta = undefined;
     }
     const dotPath = path.join(indexPath, "topology.dot");
-    writeTextAtomically(dotPath, buildDotTopology(index.nodes, index.edges, graphMeta));
+    writeTextAtomic(dotPath, buildDotTopology(index.nodes, index.edges, graphMeta), true);
     console.log(`✅ 已重建: ${dotPath}`);
 
     // 尝试读取 graph.yaml 补充信息
     try {
       const graph = readGraph(rootDir);
       const metaPath = path.join(indexPath, "meta.json");
-      writeTextAtomically(
+      writeTextAtomic(
         metaPath,
         JSON.stringify(
           {
@@ -161,6 +136,7 @@ export const rebuildCommand = defineCommand("rebuild").alias("rb")
           null,
           2,
         ),
+        true,
       );
       console.log(`✅ 已重建: ${metaPath}`);
     } catch {

@@ -496,6 +496,7 @@ index/ 是可重建的派生数据；节点和边 YAML、graph.yaml 与事件日
 ~~~bash
 graph create-node --help
 graph get-node -i implement --json
+graph get-node -i implement --also design,test --neighbors up --json
 graph status --json
 graph events --node implement --last 20
 graph events --actor cli --edge build-test --last 10 --json
@@ -563,7 +564,7 @@ node dist/cli/index.js export --docs --check
 当前发布为 **1.0.0 stable**。MCP/CLI v1 语义已冻结；源码包含 CLI、MCP、Web UI、纯文件存储、多图工作区、领域 context/ADR、快照和审计日志。
 
 ~~~text
-Tests: 899（后端）+ 123（前端）✅ | CLI: 30 命令 | MCP: 27 工具 | 状态机: 7 态 + ready 门禁 + max_attempts + passed 硬门禁 | 边类型: 9 种 | 存储: YAML + Git
+Tests: 908（后端）+ 123（前端）✅ | CLI: 30 命令 | MCP: 27 工具 | 状态机: 7 态 + ready 门禁 + max_attempts + passed 硬门禁 | 边类型: 9 种 | 存储: YAML + Git
 ~~~
 
 - GitHub：[LUKAWI/super-plumber](https://github.com/LUKAWI/super-plumber)

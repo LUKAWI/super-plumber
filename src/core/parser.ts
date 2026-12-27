@@ -17,10 +17,10 @@ import { appendEvent } from "./eventlog.js";
 // amend 的回指（原 resetGraphReview）改道 review.ts（arch-c4b 解环），
 // 不再 import 本模块。
 import { withGraphAmend } from "./amend.js";
-// 循环依赖说明：parser → index-service（invalidateIndex 写后失效）已降为单向——
+// 循环依赖说明：parser → index-service（markIndexChanged 写后失效）已降为单向——
 // index-service 的读原语（readNode/readEdge）改道 graph-io（arch-c4b 解环）。
 // fix_index_cache：写路径必须主动失效索引缓存。
-import { invalidateIndex } from "./index-service.js";
+import { markIndexChanged } from "./index-service.js";
 // arch-c1（C1）：deleteNode 缺失节点落 NODE_NOT_FOUND（与 getNode 同族单源）
 import { nodeNotFound } from "./errors.js";
 // arch-c4b 解环：文件 I/O 原语层（graph.yaml 与实体文件读写、图级锁、引用列表
@@ -137,7 +137,7 @@ export function deleteNode(
         // （validate 警告，rebuild 可自愈）。
         removeGraphRef(rootDir, "node", id);
         softDelete(filePath, { reason: opts.reason, actor: opts.actor });
-        invalidateIndex(rootDir); // 目录内容变了（rename 不改源文件 mtime 语义），主动失效
+        markIndexChanged(rootDir); // 目录内容变了（rename 不改源文件 mtime 语义），主动失效
         // F14：删除理由写入审计事件（detail）。理由与 cascade 说明可并存（"；"连接）；
         // 缺省理由时 detail 保持既有语义（仅 cascade 时才有）。（reason 取守卫段声明）
         const detailParts = [
@@ -172,7 +172,7 @@ export function deleteEdge(
         // S1-11：先撤引用再软删文件（理由同 deleteNode——防快照致命混装）
         removeGraphRef(rootDir, "edge", id);
         softDelete(filePath);
-        invalidateIndex(rootDir);
+        markIndexChanged(rootDir);
         appendEvent(rootDir, {
           actor: opts.actor ?? "unknown",
           kind: "edge_deleted",

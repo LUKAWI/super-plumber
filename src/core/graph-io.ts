@@ -5,7 +5,7 @@
 // index-service / snapshot 等低位模块直接依赖此处原语，不再经 parser 中转
 // （剪断 amend→parser、fog→parser、index-service→parser 回边）。
 //
-// 循环依赖说明：graph-io → index-service（writeGraphCore 写后 invalidateIndex）
+// 循环依赖说明：graph-io → index-service（writeGraphCore 写后 markIndexChanged）
 // 与 index-service → graph-io（readNode/readEdge 读原语）互为环，但两侧都只在
 // 函数体内调用对方导出，ESM 函数声明提升下安全（原 parser↔index-service 先例移位）。
 import * as fs from "node:fs";
@@ -42,7 +42,7 @@ import {
   isWorkspaceNotInitialized,
 } from "./errors.js";
 // 循环依赖说明见文件头。fix_index_cache：写路径必须主动失效索引缓存。
-import { invalidateIndex } from "./index-service.js";
+import { markIndexChanged } from "./index-service.js";
 
 // ── A3 锁体系扩展（f7）：图级锁 ──
 // 实体锁（withLockSync(rootDir, id)）只串行化同一实体的读-改-写；
@@ -169,7 +169,7 @@ export function writeGraphCore(rootDir: string, graph: GraphSchema): void {
   assertGraphReferenceBindings(rootDir, graph);
   const content = yaml.dump(graph, { indent: 2, lineWidth: 120 });
   writeTextAtomic(path.join(toGraphDir(rootDir), GRAPH_FILE), content);
-  invalidateIndex(rootDir);
+  markIndexChanged(rootDir);
 }
 
 export function writeGraph(rootDir: string, graph: GraphSchema): void {
@@ -204,7 +204,7 @@ export function writeNodeCore(rootDir: string, node: NodeSchema): void {
   assertExistingEntityIdentity(rootDir, "node", node.id);
   const content = yaml.dump(node, { indent: 2, lineWidth: 120 });
   writeTextAtomic(nodeFilePath(rootDir, node.id), content);
-  invalidateIndex(rootDir);
+  markIndexChanged(rootDir);
 }
 
 export function writeNode(rootDir: string, node: NodeSchema): void {
@@ -331,11 +331,39 @@ export function writeEdgeCore(rootDir: string, edge: EdgeSchema): void {
   assertExistingEntityIdentity(rootDir, "edge", edge.id);
   const content = yaml.dump(edge, { indent: 2, lineWidth: 120 });
   writeTextAtomic(edgeFilePath(rootDir, edge.id), content);
-  invalidateIndex(rootDir);
+  markIndexChanged(rootDir);
 }
 
 export function writeEdge(rootDir: string, edge: EdgeSchema): void {
   const graphDir = toGraphDir(rootDir);
   ensureGraphDir(graphDir);
   withGraphLock(graphDir, () => writeEdgeCore(graphDir, edge));
+}
+
+/** 调用方持有图锁。重复检查、文件发布和引用失败补偿必须覆盖普通节点、ADR 与边。 */
+export function createEntityLocked(
+  dir: string,
+  entity: NodeSchema | EdgeSchema,
+  syncRef = true,
+): void {
+  const kind = "source" in entity ? "edge" : "node";
+  const file = kind === "node" ? nodeFilePath(dir, entity.id) : edgeFilePath(dir, entity.id);
+  if (fs.existsSync(file)) {
+    throw new Error(`${kind === "node" ? "Node" : "Edge"} ${entity.id} already exists`);
+  }
+  ensureGraphDir(dir);
+  if ("source" in entity) writeEdgeCore(dir, entity);
+  else writeNodeCore(dir, entity);
+  if (!syncRef) return;
+  try {
+    addGraphRefLocked(dir, kind, entity.id);
+  } catch (error) {
+    try {
+      fs.rmSync(file, { force: true });
+      markIndexChanged(dir);
+    } catch {
+      /* 补偿失败仍向调用者报告原始错误 */
+    }
+    throw error;
+  }
 }
