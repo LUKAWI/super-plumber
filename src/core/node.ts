@@ -23,7 +23,7 @@ import {
   CHECKPOINT_STATUSES,
 } from "./checkpoint.js";
 import { listNodeFileNames, assertValidEntityId } from "./schema.js";
-import { buildGraphIndex, type GraphIndex } from "./index-service.js";
+import { readIndex, type GraphIndex } from "./index-service.js";
 import { governingAdrsFor, buildAdrLookup, adrFlagsFor, requiresHuman } from "./domain.js";
 import { appendEvent } from "./eventlog.js";
 import { withGraphAmend } from "./amend.js";
@@ -126,7 +126,7 @@ export function getGoverningAdrs(
   nodeId: string,
 ): ReturnType<typeof governingAdrsFor> {
   const graphDir = toGraphDir(rootDir);
-  const index = buildGraphIndex(graphDir, { useCache: true });
+  const index = readIndex(graphDir);
   return governingAdrsFor(index.nodes, index.edges, nodeId);
 }
 
@@ -153,7 +153,7 @@ export interface GateResult {
 
 export function checkReadyGate(rootDir: string, nodeId: string): GateResult {
   const graphDir = toGraphDir(rootDir);
-  const index = buildGraphIndex(graphDir, { useCache: true });
+  const index = readIndex(graphDir);
   // 真正的状态迁移仍直读前驱，不能复用先前的只读查询结果。
   return gateFor(index, nodeId, (id) => {
     try { return getNode(graphDir, id).status; }
@@ -161,37 +161,37 @@ export function checkReadyGate(rootDir: string, nodeId: string): GateResult {
   });
 }
 
-function gateFor(
-  index: GraphIndex,
-  id: string,
-  statusOf: (id: string) => string,
-  types?: Map<string, string>,
-): GateResult {
-  const unmet: GateUnmet[] = [];
-  for (const src of index.gateReverseAdj.get(id) ?? []) {
-    const status = statusOf(src);
-    if (status !== NodeStatus.Passed) {
-      unmet.push({ id: src, status, edgeType: types?.get(src) ?? "gate" });
-    }
-  }
-  if (!types && unmet.length) {
-    const first = gateTypes(index.edges, [id]).get(id);
-    for (const entry of unmet) entry.edgeType = first?.get(entry.id) ?? "gate";
-  }
-  return { ok: unmet.length === 0, unmet };
-}
-
-// 平行门控边沿用文件顺序中的首条。批读只遍历一次边集。
-function gateTypes(edges: GraphIndex["edges"], ids: readonly string[]) {
-  const targets = new Set(ids);
-  const types = new Map<string, Map<string, string>>();
+// 只有内部索引能进入下列缓存。状态变化时可继续复用同一组边的门控类型。
+const gateMaps = new WeakMap<GraphIndex["edges"], Map<string, Map<string, string>>>();
+function gateTypes(edges: GraphIndex["edges"]) {
+  let types = gateMaps.get(edges);
+  if (types) return types;
+  types = new Map();
   for (const e of edges) {
-    if (!targets.has(e.target) || !GATE_EDGE_TYPES.includes(e.type)) continue;
+    if (!GATE_EDGE_TYPES.includes(e.type)) continue;
     const sources = types.get(e.target) ?? new Map<string, string>();
     if (!sources.has(e.source)) sources.set(e.source, e.type);
     types.set(e.target, sources);
   }
+  gateMaps.set(edges, types);
   return types;
+}
+
+function gateFor(index: GraphIndex, id: string, statusOf: (id: string) => string): GateResult {
+  const unmet: GateUnmet[] = [];
+  for (const src of index.gateReverseAdj.get(id) ?? []) {
+    const status = statusOf(src);
+    if (status !== NodeStatus.Passed) {
+      unmet.push({ id: src, status, edgeType: gateTypes(index.edges).get(id)?.get(src) ?? "gate" });
+    }
+  }
+  return { ok: unmet.length === 0, unmet };
+}
+
+const detailLookups = new WeakMap<GraphIndex, ReturnType<typeof createLookup>>();
+function createLookup(nodes: NodeSchema[], edges: GraphIndex["edges"]) {
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  return { byId, governing: buildAdrLookup(nodes, edges, byId) };
 }
 
 /** 每次调用重新核验源文件。批内按输入顺序复用同一代际的状态、门禁、邻居与 ADR。 */
@@ -205,17 +205,20 @@ export function readNodeDetails(
   for (const id of ids) assertValidEntityId("节点", id);
   const dir = toGraphDir(rootDir);
   // 单独查看知识顶点无须依赖其余实体是否可解析。
-  const single = ids.length === 1 ? getNode(dir, ids[0]) : undefined;
-  const isolated = single && isKnowledgeType(single.type) && neighbors === "none" && !withFlags;
-  const index = isolated ? undefined : buildGraphIndex(dir, { useCache: true });
+  const single = ids.length === 1 && neighbors === "none" && !withFlags ? getNode(dir, ids[0]) : undefined;
+  const isolated = single && isKnowledgeType(single.type);
+  const index = isolated ? undefined : readIndex(dir);
   const nodes = index?.nodes ?? [single!];
   const edges = index?.edges ?? [];
-  const byId = new Map(nodes.map((n) => [n.id, n]));
+  let lookup = index && detailLookups.get(index);
+  if (!lookup) {
+    lookup = createLookup(nodes, edges);
+    if (index) detailLookups.set(index, lookup);
+  }
+  const { byId, governing } = lookup;
   const statusOf = (id: string) => byId.get(id)?.status ?? "missing";
   const compact = (list: string[] = []) => list.map((id) => ({ id, status: statusOf(id) }));
-  const governing = buildAdrLookup(nodes, edges);
   const flags = withFlags ? adrFlagsFor(nodes, edges) : undefined;
-  const types = gateTypes(edges, ids);
   return ids.map((id) => {
     const node = byId.get(id);
     if (!node) throw nodeNotFound(id);
@@ -226,10 +229,10 @@ export function readNodeDetails(
       allowed_transitions: allowedTransitionsFor(node),
       checkpoint_aggregate: node.checkpoints?.length ? aggregateCheckpointStatus(node.checkpoints) : null,
       ...(requiresHuman(node.checkpoints) ? { requires_human: true } : {}),
-      ready_gate: knowledge ? { ok: true, unmet: [] } : gateFor(index!, id, statusOf, types.get(id)),
+      ready_gate: knowledge ? { ok: true, unmet: [] } : gateFor(index!, id, statusOf),
       ...(gov && (gov.current.length || gov.superseded.length) ? { governing_adrs: gov } : {}),
-      ...(neighbors === "up" ? { neighbors_up: compact(index?.reverseAdj.get(id)) } : {}),
-      ...(neighbors === "down" ? { neighbors_down: compact(index?.adjacency.get(id)) } : {}),
+      ...(neighbors === "up" || neighbors === "both" ? { neighbors_up: compact(index?.reverseAdj.get(id)) } : {}),
+      ...(neighbors === "down" || neighbors === "both" ? { neighbors_down: compact(index?.adjacency.get(id)) } : {}),
       ...(flags?.has(id) ? { adr_flags: flags.get(id) } : {}),
     };
   });
@@ -467,19 +470,7 @@ export function updateExecutionReport(
 export function updateNodeContent(
   rootDir: string,
   id: string,
-  updates: Partial<
-    Pick<
-      NodeSchema,
-      | "plan"
-      | "expected_outcome"
-      | "checkpoints"
-      | "assigned_to"
-      | "label"
-      | "max_attempts"
-      | "contracts"
-      | "execution_report"
-    >
-  >,
+  updates: NodeUpdates,
   opts: { actor?: string; resetAttempts?: boolean } = {},
 ): NodeSchema {
   return withLockSync(rootDir, id, () => {
@@ -735,54 +726,21 @@ export interface NodeUpdateParams {
   reset_attempts?: boolean;
 }
 
-export function buildNodeUpdates(
-  node: NodeSchema,
-  params: NodeUpdateParams,
-): Partial<
-  Pick<
-    NodeSchema,
-    | "plan"
-    | "expected_outcome"
-    | "checkpoints"
-    | "assigned_to"
-    | "label"
-    | "max_attempts"
-    | "context"
-    | "boundary"
-    | "glossary"
-    | "contracts"
-    | "superseded_by"
-  >
-> {
-  const updates: Record<string, unknown> = {};
+type NodeUpdates = Partial<Pick<NodeSchema,
+  "plan" | "expected_outcome" | "checkpoints" | "assigned_to" | "label" | "max_attempts" |
+  "priority" | "context" | "boundary" | "glossary" | "contracts" | "superseded_by" | "execution_report"
+>>;
 
+export function buildNodeUpdates(node: NodeSchema, params: NodeUpdateParams): NodeUpdates {
+  const updates: NodeUpdates = {};
   if (params.plan_description !== undefined) {
-    updates.plan = {
-      ...(node.plan
-        ? {
-            input_from: node.plan.input_from,
-            output_to: node.plan.output_to,
-            required_context: node.plan.required_context,
-          }
-        : {}),
-      description: params.plan_description,
-    };
+    updates.plan = { ...node.plan, description: params.plan_description };
   }
-  if (params.clear_dod) {
+  if (params.clear_dod || params.add_dod?.length) {
+    const existing = params.clear_dod ? [] : node.expected_outcome?.definition_of_done ?? [];
     updates.expected_outcome = {
-      ...(node.expected_outcome
-        ? { quality_gates: node.expected_outcome.quality_gates }
-        : {}),
-      definition_of_done: [],
-    };
-  }
-  if (params.add_dod && params.add_dod.length > 0) {
-    const existing = node.expected_outcome?.definition_of_done ?? [];
-    updates.expected_outcome = {
-      ...(node.expected_outcome
-        ? { quality_gates: node.expected_outcome.quality_gates }
-        : {}),
-      definition_of_done: [...existing, ...params.add_dod],
+      ...node.expected_outcome,
+      definition_of_done: [...existing, ...(params.add_dod ?? [])],
     };
   }
   if (params.add_checkpoints && params.add_checkpoints.length > 0) {
@@ -826,21 +784,5 @@ export function buildNodeUpdates(
   if (params.superseded_by !== undefined) {
     updates.superseded_by = params.superseded_by;
   }
-  return updates as Partial<
-    Pick<
-      NodeSchema,
-      | "plan"
-      | "expected_outcome"
-      | "checkpoints"
-      | "assigned_to"
-      | "label"
-      | "max_attempts"
-      | "priority"
-      | "context"
-      | "boundary"
-      | "glossary"
-      | "contracts"
-      | "superseded_by"
-    >
-  >;
+  return updates;
 }

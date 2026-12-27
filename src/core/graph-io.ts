@@ -98,9 +98,6 @@ function graphRefId(kind: "node" | "edge", file: string): string {
   }
   const id = file.slice(prefix.length, -".yaml".length);
   assertValidEntityId(kind === "node" ? "节点" : "边", id);
-  if (file !== `${prefix}${id}.yaml`) {
-    throw new Error(`非规范${kind === "node" ? "节点" : "边"}引用: "${file}"`);
-  }
   return id;
 }
 

@@ -6,9 +6,11 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import * as io from "../../src/core/graph-io.js";
+import { readIndex } from "../../src/core/index-service.js";
+import { parallelStats } from "../../src/core/stat-pool.js";
 import * as sources from "../../src/core/source-snapshot.js";
 import {
-  buildGraphIndex, resetIndexCache, persistGraphIndex, createGraph, createNode,
+  buildGraphIndex, readSchedule, buildNodeUpdates, invalidateIndex, resetIndexCache, persistGraphIndex, createGraph, createNode,
   createEdge, readNodeDetails, NodeType, EdgeType, AdrStatus, validateGraphDir, computeNextActions,
 } from "../../src/core/index.js";
 
@@ -174,4 +176,143 @@ describe("逐文件增量索引", () => {
     resetIndexCache();
     expect(read()).toEqual(buildGraphIndex(dir));
   }, 15000);
+});
+
+function expand(count = 80) {
+  const template = fs.readFileSync(file("nodes/a.yaml"), "utf8");
+  for (let i = 0; i < count; i++) {
+    fs.writeFileSync(file("nodes/n" + i + ".yaml"), template.replace("id: a", "id: n" + i));
+  }
+}
+
+describe("累计差异和邻接复用", () => {
+  it("只改节点不重建邻接，改边仅替换受影响的行，并隔离公开对象", () => {
+    expand();
+    const old = readIndex(dir);
+    const exposed = read();
+    expect(readSchedule(dir).index).toBe(exposed);
+    exposed.nodes[0].label = "bad";
+    exposed.adjacency.get("a")!.push("bad");
+    expect(readNodeDetails(dir, ["a"], "down")[0].neighbors_down).toEqual([{ id: "b", status: "pending" }]);
+    io.writeNode(dir, { ...io.readNode(dir, "b"), label: "Bee" });
+    const changed = readIndex(dir);
+    expect(changed.nodes[0].label).toBe("a");
+    expect(changed.adjacency).toBe(old.adjacency);
+    expect(changed.reverseAdj).toBe(old.reverseAdj);
+    expect(changed.gateReverseAdj).toBe(old.gateReverseAdj);
+    expect(changed.adjacency.get("a")).toEqual(["b"]);
+    const checkpoint = fs.readFileSync(file("index/graph.base.json"));
+    io.writeEdge(dir, { ...io.readEdge(dir, "ab"), target: "c" });
+    const current = readIndex(dir);
+    expect(current.adjacency.get("a")).toEqual(["c"]);
+    expect(current.reverseAdj.get("b")).toEqual([]);
+    expect(current.reverseAdj.get("n1")).toBe(old.reverseAdj.get("n1"));
+    expect(old.adjacency.get("a")).toEqual(["b"]);
+    expect(fs.readFileSync(file("index/graph.base.json"))).toEqual(checkpoint);
+    expect(fs.existsSync(file("index/graph.json"))).toBe(false);
+    expect(fs.statSync(file("index/graph.delta.json")).size).toBeLessThan(checkpoint.length / 10);
+    expect(persistGraphIndex(dir, exposed)).toBe(false);
+    resetIndexCache();
+    const nodes = vi.spyOn(io, "readNode"), edges = vi.spyOn(io, "readEdge");
+    const restored = read();
+    expect(nodes).not.toHaveBeenCalled();
+    expect(edges).not.toHaveBeenCalled();
+    expect(restored).toEqual(current);
+    expect(persistGraphIndex(dir, restored)).toBe(true);
+    expect(cache().nodes[1].label).toBe("Bee");
+    expect(cache().adjacency.a).toEqual(["c"]);
+    expect(fs.readdirSync(file("index"))).toEqual(["graph.json"]);
+  });
+
+  it("插删、缺失端点、平行门控边和边类型改变可重放，顺序等同回源", () => {
+    expand();
+    read();
+    const ab = io.readEdge(dir, "ab");
+    io.writeEdge(dir, { ...ab, id: "aa", source: "c" });
+    io.writeEdge(dir, { ...ab, id: "ac" });
+    expect(read().reverseAdj.get("b")).toEqual(["c", "a", "a"]);
+    expect(read().gateReverseAdj.get("b")).toEqual(["c", "a"]);
+    fs.renameSync(file("nodes/a.yaml"), file("nodes/a.deleted.yaml"));
+    expect(read().reverseAdj.get("b")).toEqual(["c"]);
+    expect(read().gateReverseAdj.get("b")).toEqual(["c", "a"]);
+    fs.renameSync(file("nodes/a.deleted.yaml"), file("nodes/a.yaml"));
+    io.writeEdge(dir, { ...ab, type: EdgeType.FanIn });
+    fs.unlinkSync(file("edges/ac.yaml"));
+    const changed = read();
+    expect(changed.reverseAdj.get("b")).toEqual(["c"]);
+    expect(changed.gateReverseAdj.get("b")).toEqual(["c", "a"]);
+    expect(fs.existsSync(file("index/graph.delta.json"))).toBe(true);
+    resetIndexCache();
+    expect(read()).toEqual(changed);
+    expect(buildGraphIndex(dir)).toEqual(changed);
+  });
+
+  it("损坏增量只从已验证基线恢复，损坏基线回源，显式清空移除所有派生数据", () => {
+    expand();
+    read();
+    io.writeNode(dir, { ...io.readNode(dir, "b"), label: "fresh" });
+    const expected = read();
+    const patch = file("index/graph.delta.json");
+    fs.writeFileSync(patch, fs.readFileSync(patch, "utf8").replace("fresh", "wrong"));
+    resetIndexCache();
+    expect(read()).toEqual(expected);
+    expect(fs.readFileSync(patch, "utf8")).toContain("fresh");
+    fs.writeFileSync(file("index/graph.base.json"), "{");
+    resetIndexCache();
+    expect(read()).toEqual(expected);
+    expect(cache().nodes[1].label).toBe("fresh");
+    io.writeNode(dir, { ...io.readNode(dir, "c"), label: "C" });
+    read();
+    invalidateIndex(dir);
+    expect(fs.readdirSync(file("index"))).toEqual([]);
+  });
+
+  it("另一进程重建后旧内存不得发布无法重放的差异", async () => {
+    expand();
+    read();
+    const entry = pathToFileURL(path.resolve("dist/core/index.js")).href;
+    const code = `import { buildGraphIndex, persistGraphIndex, readNode, writeNode } from ${JSON.stringify(entry)};
+      const dir = process.argv[1];
+      writeNode(dir, { ...readNode(dir, "a"), label: "A" });
+      if (!persistGraphIndex(dir, buildGraphIndex(dir))) process.exit(1);`;
+    await promisify(execFile)(process.execPath, ["--input-type=module", "-e", code, dir]);
+    io.writeNode(dir, { ...io.readNode(dir, "c"), label: "C" });
+    expect(read().nodes.slice(0, 3).map(n => n.label)).toEqual(["A", "b", "C"]);
+    resetIndexCache();
+    const spy = vi.spyOn(io, "readNode");
+    expect(read().nodes[2].label).toBe("C");
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("并行分片与同步文件身份一致，硬链接等长写回拨时间也立即生效，缺文件拒绝整批结果", () => {
+    expand(800);
+    const prefix = file("nodes") + path.sep;
+    const names = fs.readdirSync(prefix);
+    const rows = parallelStats(prefix, names);
+    if (os.availableParallelism() > 1) expect(rows).toBeDefined();
+    if (rows) {
+      for (let i = 0; i < names.length; i++) {
+        const st = fs.statSync(prefix + names[i], { bigint: true });
+        expect([...rows.subarray(i * 5, i * 5 + 5)]).toEqual([st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs]);
+      }
+    }
+    const alias = file("alias");
+    fs.linkSync(file("nodes/n79.yaml"), alias);
+    const past = new Date("2001-01-01T00:00:00Z");
+    fs.utimesSync(alias, past, past);
+    const old = read();
+    expect(read()).toBe(old);
+    fs.writeFileSync(alias, fs.readFileSync(alias, "utf8").replace("label: a", "label: X"));
+    fs.utimesSync(alias, past, past);
+    expect(read().nodes.find(n => n.id === "n79")?.label).toBe("X");
+    expect(parallelStats(prefix, [...names, "gone.yaml"])).toBeUndefined();
+    expect(read()).toEqual(buildGraphIndex(dir));
+  }, 30000);
+
+  it("清空后追加完成标准，同时保留质量门禁", () => {
+    const quality_gates = [{ check: "test", method: "auto" as const }];
+    const node = { ...io.readNode(dir, "a"), expected_outcome: { quality_gates, definition_of_done: ["旧"] } };
+    expect(buildNodeUpdates(node, { clear_dod: true, add_dod: ["新"] }).expected_outcome)
+      .toEqual({ quality_gates, definition_of_done: ["新"] });
+  });
 });

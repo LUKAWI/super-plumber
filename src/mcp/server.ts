@@ -25,15 +25,13 @@ import {
   reclaimNode,
   listNodes,
   type CreateNodeParams,
-  type NodeUpdateParams,
 } from "../core/node.js";
 import { createEdge as createEdgeOp, listEdges } from "../core/edge.js";
-import { readGraphView } from "../core/index-service.js";
+import { readGraphView, readIndex } from "../core/index-service.js";
 import { deleteNode, deleteEdge, updateGraph, rebuildGraphRefs, approveGraph, graduateFog } from "../core/parser.js";
 import { withGraphAmend, planAmendNudge } from "../core/amend.js";
 import {
   type NextActionsResult,
-  buildGraphIndex,
   computeNextActions,
   computeNextActionsAll,
   surveyWorkspace,
@@ -482,15 +480,15 @@ server.registerTool(
   {
     description:
       "读取节点完整内容及 allowed_transitions、checkpoint_aggregate、requires_human、ready_gate、governing_adrs；" +
-      "include_neighbors=up/down 追加索引缓存中的邻居紧凑列表，替代局部 graph_traverse。",
+      "include_neighbors=up/down/both 追加拓扑邻居及状态。",
     inputSchema: {
       id: z.string().describe("节点 ID"),
       also: z.array(z.string()).min(1).max(199).optional().describe("同代际追加查询的 ID，按主 ID、追加 ID 顺序返回 items"),
       include_neighbors: z
-        .enum(["up", "down", "none"])
+        .enum(["up", "down", "both", "none"])
         .optional()
         .default("none")
-        .describe("附加返回拓扑上游(up)/下游(down)相邻节点（紧凑字段）"),
+        .describe("附加返回拓扑上游(up)/下游(down)/双向(both)相邻节点（紧凑字段）"),
     },
   },
   async ({ id, also, include_neighbors }) => {
@@ -667,7 +665,7 @@ server.registerTool(
   async ({ node_id, direction, max_depth, max_nodes }) => {
     const gctx = await resolveGraphCtx();
     const rootDir = gctx.dir;
-    const index = buildGraphIndex(rootDir, { useCache: true });
+    const index = readIndex(rootDir);
     // 起点不存在时明确报错（曾静默返回 [node_id] 误导 agent 以为节点存在）
     if (!index.adjacency.has(node_id)) {
       throw new Error(`Node ${node_id} not found`);
@@ -742,7 +740,7 @@ server.registerTool(
     const rootDir = gctx.dir;
     // S2-8（f12）：与 graph_get_graph 同一 I/O 模型——命中索引缓存，
     // 重复查询不再全量读盘（此前 listNodes 逐文件读 + schema 校验）
-    const nodes = buildGraphIndex(rootDir, { useCache: true }).nodes;
+    const nodes = readIndex(rootDir).nodes;
     const filtered = nodes.filter((n) => {
       if (query && !n.id.includes(query) && !n.label.includes(query)) return false;
       if (status && n.status !== status) return false;
@@ -1112,32 +1110,18 @@ server.registerTool(
         .describe("显式把 attempts 重置为 0（写审计事件；修改 plan 不再自动重置）"),
     },
   },
-  async ({ id, plan_description, add_dod, clear_dod, add_checkpoints, set_assigned_to, label, max_attempts, set_priority, set_context, boundary, glossary_add, contract_add, superseded_by, reset_attempts }) => {
+  async ({ id, reset_attempts, ...params }) => {
     const gctx = await resolveGraphCtx();
     const rootDir = gctx.dir;
     const node = await hintMissing(gctx, [id], () => getNode(rootDir, id));
-    const updates = buildNodeUpdates(node, {
-      ...(plan_description !== undefined ? { plan_description } : {}),
-      ...(add_dod ? { add_dod } : {}),
-      ...(clear_dod ? { clear_dod } : {}),
-      ...(add_checkpoints ? { add_checkpoints: add_checkpoints as NodeUpdateParams["add_checkpoints"] } : {}),
-      ...(set_assigned_to !== undefined ? { set_assigned_to } : {}),
-      ...(label !== undefined ? { label } : {}),
-      ...(max_attempts !== undefined ? { max_attempts } : {}),
-      ...(set_priority !== undefined ? { set_priority } : {}),
-      ...(set_context !== undefined ? { set_context } : {}),
-      ...(boundary !== undefined ? { boundary } : {}),
-      ...(glossary_add !== undefined ? { glossary_add } : {}),
-      ...(contract_add !== undefined ? { contract_add: contract_add as NodeUpdateParams["contract_add"] } : {}),
-      ...(superseded_by !== undefined ? { superseded_by } : {}),
-    });
+    const updates = buildNodeUpdates(node, params);
     if (Object.keys(updates).length === 0 && !reset_attempts) {
       throw new Error("没有指定任何更新项（至少传一个可选参数）");
     }
     // F21 (c)（DEC-7 / adr_0006）：改 passed/blocked 节点 plan 的响应 nudge——
     // 纯提示不改状态、不拦截写操作；与 CLI update-node 共用同一实现（双通道一致）。
     // node 为更新前快照：nudge 判据 = 更新前状态 + 本次请求是否涉及 plan。
-    const nudge = planAmendNudge(node, { planChanged: plan_description !== undefined });
+    const nudge = planAmendNudge(node, { planChanged: params.plan_description !== undefined });
     const updated = updateNodeContent(rootDir, id, updates, {
       actor: mcpActor(),
       ...(reset_attempts ? { resetAttempts: true } : {}),

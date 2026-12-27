@@ -479,6 +479,8 @@ This lets you:
 
 index/ contains rebuildable derived data. graph.yaml, node and edge YAML files, and event logs are the important records. Whether to commit .graph depends on your team's audit and recovery requirements.
 
+Queries can reuse a checkpoint and a cumulative delta. Run `graph rebuild` before consuming a standalone `index/graph.json`. See [index design and benchmarks](docs/workspace-optimization-review.md).
+
 ## CLI reference
 
 Every command has --help. The complete command surface is grouped below:
@@ -495,7 +497,7 @@ Useful commands:
 ~~~bash
 graph create-node --help
 graph get-node -i implement --json
-graph get-node -i implement --also design,test --neighbors up --json
+graph get-node -i implement --also design,test --neighbors both --json
 graph status --json
 graph events --node implement --last 20
 graph events --actor cli --edge build-test --last 10 --json
@@ -555,7 +557,7 @@ The canonical integration assets live under integrations/src/. After changing a 
 ~~~bash
 node scripts/sync-integrations.mjs
 node scripts/sync-integrations.mjs --check
-node dist/cli/index.js export --docs --check
+node scripts/release-docs-check.mjs
 ~~~
 
 ## Project status
@@ -563,7 +565,7 @@ node dist/cli/index.js export --docs --check
 The current release is **1.0.0 stable**. The MCP/CLI v1 semantics are frozen; the source includes the CLI, MCP server, Web UI, YAML storage, multiple graphs per workspace, domain contexts and ADRs, snapshots, and audit events.
 
 ~~~text
-Tests: 908 (backend) + 123 (frontend) ✅ | CLI: 30 commands | MCP: 27 tools | State machine: 7 states + ready gate + max_attempts + passed hard gate | Edge types: 9 | Storage: YAML + Git
+Tests: 915 (backend) + 123 (frontend) ✅ | CLI: 30 commands | MCP: 27 tools | State machine: 7 states + ready gate + max_attempts + passed hard gate | Edge types: 9 | Storage: YAML + Git
 ~~~
 
 - GitHub: [LUKAWI/super-plumber](https://github.com/LUKAWI/super-plumber)

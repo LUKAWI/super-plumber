@@ -50,6 +50,10 @@ try {
     assert.equal(api.validateGraphDir(dir).ok, true);
   }
   console.log(JSON.stringify({ size, node: process.version, platform: process.platform, unit: "ms" }));
+  await compare("hot index", (api, dir) => {
+    const { generation, ...index } = api.buildGraphIndex(dir, { useCache: true });
+    return index;
+  });
   await compare("next", (api, dir) => api.computeNextActions(dir, opts));
   await compare("validate", (api, dir) => api.validateGraphDir(dir));
   await compare("next --all", (api, _, v) => api.computeNextActionsAll(workspaces[v], opts));
@@ -74,6 +78,25 @@ try {
     assert.equal(next.blocked.find((n) => n.id === node.id)?.label, "Edit " + i);
     return next;
   });
+  function publishedSizes() {
+    return dirs.map(dir => {
+      const folder = path.join(dir, "index");
+      const name = fs.existsSync(path.join(folder, "graph.json")) ? "graph.json" : "graph.delta.json";
+      return { name, bytes: fs.statSync(path.join(folder, name)).size };
+    });
+  }
+  console.log(JSON.stringify({ afterNode: publishedSizes() }));
+  if (size >= 3) {
+    await compare("write one edge + next", (api, dir, _, i) => {
+      const edge = api.readEdge(dir, "e00001");
+      const source = i % 2 === 0 ? "n00000" : "n00001";
+      api.writeEdge(dir, { ...edge, source });
+      const next = api.computeNextActions(dir, opts);
+      assert.equal(next.blocked.find(n => n.id === edge.target)?.unmet[0].id, source);
+      return next;
+    });
+    console.log(JSON.stringify({ afterEdge: publishedSizes() }));
+  }
   await compare("CLI get-node --neighbors up", (_, dir, v) => JSON.parse(execFileSync(
     process.execPath, [path.join(builds[v], "cli/index.js"), "get-node", "-i", "n00001", "--neighbors", "up", "--json"],
     { cwd: workspaces[v], encoding: "utf8", windowsHide: true },
@@ -99,12 +122,16 @@ try {
     const ids = Array.from({ length: Math.min(128, size) }, (_, i) => "n" + String(i).padStart(5, "0"));
     for (const v of [0, 1]) await get(v, ids[0]);
     await compare("MCP single", (_, dir, v) => get(v, ids[1]));
-    await compare("MCP serial vs batch " + ids.length, async (_, dir, v) => {
-      if (v === 1) return (await get(v, ids[0], ids.slice(1))).items;
-      const items = [];
-      for (const id of ids) items.push(await get(v, id));
-      return items;
-    });
+    if (process.argv.includes("--serial-baseline")) {
+      await compare("MCP serial vs batch " + ids.length, async (_, dir, v) => {
+        if (v === 1) return (await get(v, ids[0], ids.slice(1))).items;
+        const items = [];
+        for (const id of ids) items.push(await get(v, id));
+        return items;
+      });
+    } else {
+      await compare("MCP batch " + ids.length, (_, dir, v) => get(v, ids[0], ids.slice(1)));
+    }
   }
 } finally {
   await Promise.allSettled(clients.map((client) => client.close()));

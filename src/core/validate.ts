@@ -4,6 +4,7 @@
 // 现编排步骤（graph.yaml 骨架 → 节点/边逐文件 schema → 幽灵端点 → 领域规则 → 文案 lint
 // → 拓扑/环（含 fan 门控隐藏环）→ 引用列表双向漂移）与全部警告文案正文住这里；
 // 渠道只做呈现：CLI 渲染进度行与退出码，MCP 渲染五字段 JSON（ok 语义 = errors 为空）。
+import { sortAdjacency } from "./adjacency.js";
 import { readGraph } from "./parser.js";
 import { isWorkspaceNotInitialized } from "./errors.js";
 import { topologicalSort, detectCycles, detectHiddenCycles } from "./graph.js";
@@ -238,7 +239,11 @@ export function validateGraphDir(rootDir: string): GraphValidateResult {
   const ids = nodes.map((n) => n.id);
   let cycles: string[][] = [];
   try {
-    topologicalSort(ids, edges);
+    if (cachedIndex) {
+      const degree = new Map<string, number>();
+      for (const [id, sources] of cachedIndex.reverseAdj) degree.set(id, sources.length);
+      sortAdjacency(ids, cachedIndex.adjacency, degree);
+    } else topologicalSort(ids, edges);
   } catch (e: any) {
     errors.push(`拓扑排序失败: ${e.message}`);
     topo_ok = false;

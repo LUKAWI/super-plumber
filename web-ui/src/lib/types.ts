@@ -1,157 +1,27 @@
-export type NodeStatus =
-	| "pending"
-	| "ready"
-	| "running"
-	| "passed"
-	| "failed"
-	| "blocked"
-	| "cancelled";
-// v0.5 知识顶点：领域语义一等公民（与后端 core/types.ts 对齐）
-export type NodeType =
-	| "task"
-	| "checkpoint"
-	| "decision"
-	| "gate"
-	| "context"
-	| "adr";
-// ADR 顶点私有状态机（context 顶点完全无状态，恒 pending）
-export type AdrStatus = "proposed" | "accepted" | "superseded";
-export type EdgeType =
-	| "depends_on"
-	| "validates"
-	| "shares_context"
-	| "fan_out"
-	| "fan_in"
-	| "fallback"
-	| "iterates"
-	| "decides"
-	| "relates";
+// JSON 边界使用字符串字面量，实体字段随核心 schema 演进。仅导入类型，保留旧图的宽松检查点字段。
+import type * as Core from "../../../src/core/types";
+import type { NodeType, NodeStatus, EdgeType, AdrStatus } from "../../../src/shared/graph-view";
+export { isKnowledgeType, type NodeType, type NodeStatus, type EdgeType, type AdrStatus } from "../../../src/shared/graph-view";
+export type {
+	Plan, ExpectedOutcome, ExecutionReport, GlossaryEntry, Contract as EdgeContract, ContextContractDecl,
+} from "../../../src/core/types";
 
-// 知识顶点集合（context/adr）：不进调度桶、不占拓扑序
-export const KNOWLEDGE_NODE_TYPES: readonly NodeType[] = ["context", "adr"];
+export type GraphFog = Core.GraphFog;
 
-export function isKnowledgeType(type: NodeType): boolean {
-	return KNOWLEDGE_NODE_TYPES.includes(type);
-}
-
-export interface Plan {
-	description: string;
-	input_from?: { node: string; artifact: string }[];
-	required_context?: { key: string; source: string }[];
-	output_to?: { node: string; artifact: string }[];
-}
-
-export interface ExpectedOutcome {
-	definition_of_done: string[];
-	quality_gates?: { check: string; method: "auto" | "cross_review" | "human" }[];
-}
-
-export interface Checkpoint {
-	id: string;
-	label: string;
+export interface Checkpoint extends Pick<Core.Checkpoint, "id" | "label"> {
 	status: string;
 	verifier: string;
 }
 
-export interface ExecutionReport {
-	summary: string;
-	artifacts?: string[];
-	blockers?: string[];
-	notes?: string;
-	started_at?: string;
-	completed_at?: string;
-	verification?: {
-		verdict: "pending" | "passed" | "failed";
-		checked_at?: string;
-		note?: string;
-	};
-}
-
-// v0.5 术语表条目（context 顶点内容，"节点即文档"）
-export interface GlossaryEntry {
-	term: string;
-	definition: string;
-}
-
-export interface NodeSchema {
-	id: string;
+export interface NodeSchema extends Omit<Core.NodeSchema, "type" | "status" | "checkpoints"> {
 	type: NodeType;
-	label: string;
-	level: number;
-	/** FIX-F1：调度优先级（≥0，越小越先被推荐；缺省 = 最低优先级） */
-	priority?: number;
-	/** v0.5：归属的 context 顶点 id（外键；知识顶点自身不用此字段） */
-	context?: string;
-	/** v0.5（context 顶点）：上下文边界描述 */
-	boundary?: string;
-	/** v0.5（context 顶点）：术语表 */
-	glossary?: GlossaryEntry[];
-	/** IL-012（context 顶点）：对其他 context 的默认契约声明 */
-	contracts?: ContextContractDecl[];
-	/** v0.5（adr 顶点）：决策内容（label 即标题，decision 必填） */
-	decision?: string;
-	background?: string;
-	considered_options?: string;
-	why?: string;
-	consequences?: string;
-	/** v0.5（adr 顶点）：接替者 ADR id（status=superseded 时必填） */
-	superseded_by?: string;
-	plan?: Plan;
-	expected_outcome?: ExpectedOutcome;
-	checkpoints?: Checkpoint[];
-	/** 工作流七态；adr 顶点为三态（proposed/accepted/superseded）；context 恒 pending */
 	status: NodeStatus | AdrStatus;
-	assigned_to?: string;
-	execution_report?: ExecutionReport;
-	attempts: number;
-	max_attempts: number;
-	created_at: string;
-	updated_at: string;
+	checkpoints?: Checkpoint[];
 	[key: string]: unknown;
 }
 
-export interface EdgeContract {
-	produces?: string;
-	consumed_by?: { artifact: string; used_as: string }[];
-	validation?: { required: boolean; method: string };
-}
-
-export interface ContextContractDecl {
-	to: string;
-	contract: EdgeContract;
-}
-
-export interface EdgeSchema {
-	id: string;
-	source: string;
-	target: string;
+export interface EdgeSchema extends Omit<Core.EdgeSchema, "type"> {
 	type: EdgeType;
-	contract?: EdgeContract;
-	/** v0.5（relates 边）：领域关系自由标注（upstream/downstream/shared-kernel…），非枚举 */
-	rel_kind?: string;
-}
-
-// adr_0007（0.9.0）：图级雾区概要——/api/graph 与 ws graph:full/graph:update
-// 载荷顶层透出（serializeGraphIndex），图无雾时字段缺省；毕业后刷新即消失。
-// 与后端 src/core/types.ts 的 GraphFog 对齐（前端不 import 后端）。
-export interface GraphFog {
-	/** 雾区标识（非节点 id；如 "release-automation"） */
-	id: string;
-	/** 雾区描述：哪里模糊、为什么暂时不展开 */
-	description: string;
-	/** 毕业条件：怎样算想清楚了 */
-	graduation: string;
-	/** 已点火的 research 票节点 id */
-	ignited?: string[];
-}
-
-// next-actions 条目（ready / ready_eligible）：与后端 index-service.ts 的 schedEntry 对齐
-export interface NextActionEntry {
-	id: string;
-	label: string;
-	priority?: number;
-	/** superseded ADR 沿 decides 边传播的"决策依据已过时"警告 */
-	adr_flags?: string[];
 }
 
 export interface GraphIndex {

@@ -17,7 +17,7 @@ import {
   type NodeSchema,
   type EdgeSchema,
   type GraphSchema,
-  type GraphClass,
+  GRAPH_CLASSES,
 } from "./types.js";
 import { toGraphDir } from "./graph-dir.js";
 // arch-c1（C1）：校验失败族落机器可读 code（单源 errors.ts）
@@ -65,12 +65,8 @@ const REVIEW_STATUSES = ["approved", "self", "unreviewed"];
 // DEC-2：图级工作类标注合法值（F03/F13，0.9.0 随雾区机制进 schema）。
 // arch-c4a 单源枚举：quick|standard|program 的唯一运行时定义——CLI init/update-graph
 // 与 MCP graph_update_graph 的校验与帮助/错误文案一律消费此处，禁止重写字面量。
-// types.ts 的 GraphClass 联合是其类型镜像（types 不能反向 import schema，避免
-// types→schema 环），漂移由下方编译钳 + tests/core/graph-class.test.ts 双向拦截。
-export const GRAPH_CLASSES = ["quick", "standard", "program"] as const satisfies readonly GraphClass[];
-// 编译期钳（另一方向由 satisfies 承担）：GraphClass 联合出现枚举未含的成员 → 编译失败
-type _GraphClassCoveredByEnum = [GraphClass] extends [(typeof GRAPH_CLASSES)[number]] ? true : never;
-const _GRAPH_CLASS_COVERAGE_CLAMP: _GraphClassCoveredByEnum = true;
+// 类型直接从同一常量推导。保留此前的 schema 导入路径。
+export { GRAPH_CLASSES };
 
 // ── 实体 ID 规则（S0-3 路径穿越防护）──
 // ID 直接拼入文件路径（nodes/<id>.yaml、edges/<id>.yaml）：禁路径分隔符、
@@ -619,8 +615,9 @@ const DELETED_FILE_RE = /\.deleted(\.\d+)?\.yaml$/;
 
 function listEntityFiles(rootDir: string, directory: string): string[] {
   const dir = path.join(toGraphDir(rootDir), directory);
-  if (!fs.existsSync(dir)) return [];
-  if (!fs.statSync(dir).isDirectory()) {
+  const info = fs.statSync(dir, { throwIfNoEntry: false });
+  if (!info) return [];
+  if (!info.isDirectory()) {
     throw new Error(`${directory} 目录损坏（存在同名文件）: ${dir}`);
   }
   return fs.readdirSync(dir).filter((f) => f.endsWith(".yaml") && !DELETED_FILE_RE.test(f));

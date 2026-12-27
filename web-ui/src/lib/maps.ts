@@ -1,10 +1,8 @@
-// web-ui/src/lib/maps.ts — v0.5 map 过滤架构的纯逻辑（与后端 src/core/domain.ts 对齐，前端不 import 后端）
 // 图是真相源，map 是派生视图：归属按顶点类型推导，边可见性按两端所属 map 交集判定。
 import { isKnowledgeType, type EdgeSchema, type NodeSchema } from "./types";
 
-// ── map 派生 ──
-
-export type MapKind = "workflow" | "domain";
+import { nodeMapOf, edgeMapsOf, type MapKind } from "../../../src/shared/graph-view";
+export { nodeMapOf, edgeMapsOf, type MapKind, deriveMaps, adrFlagsFor } from "../../../src/shared/graph-view";
 
 /** 透镜开关集：任意子集叠加（工作流默认开） */
 export interface ActiveMaps {
@@ -13,32 +11,6 @@ export interface ActiveMaps {
 }
 
 export const DEFAULT_ACTIVE_MAPS: ActiveMaps = { workflow: true, domain: false };
-
-/** 顶点所属 map：知识类型（context/adr）→ domain，工作流类型 → workflow（按类型派生，零新存储） */
-export function nodeMapOf(node: Pick<NodeSchema, "type">): MapKind {
-	return isKnowledgeType(node.type) ? "domain" : "workflow";
-}
-
-/** 从节点集派生两个 map 视图 */
-export function deriveMaps(nodes: NodeSchema[]): Record<MapKind, NodeSchema[]> {
-	const workflow: NodeSchema[] = [];
-	const domain: NodeSchema[] = [];
-	for (const n of nodes) (nodeMapOf(n) === "domain" ? domain : workflow).push(n);
-	return { workflow, domain };
-}
-
-/**
- * 边两端顶点所属的 map 集合（去重）。
- * decides 边连接 domain(adr) 与 workflow 节点 → { workflow, domain }。
- */
-export function edgeMapsOf(edge: EdgeSchema, byId: Map<string, NodeSchema>): MapKind[] {
-	const kinds = new Set<MapKind>();
-	const s = byId.get(edge.source);
-	const t = byId.get(edge.target);
-	if (s) kinds.add(nodeMapOf(s));
-	if (t) kinds.add(nodeMapOf(t));
-	return [...kinds];
-}
 
 /**
  * 边可见性规则（map 过滤架构核心约束；2026-08-28 修订）：
@@ -104,48 +76,4 @@ export function isContractEdge(edge: EdgeSchema, byId: Map<string, NodeSchema>):
 	const t = byId.get(edge.target);
 	if (!s?.context || !t?.context) return false;
 	return s.context !== t.context;
-}
-
-// ── adr_flags 预计算（与后端 adrFlagsFor 同语义：superseded 沿 decides 传播）──
-
-/**
- * 工作流节点 → "决策依据已过时" 警告列表。
- * decides 打在 context 上时传播给全体成员（簇级打标）。
- */
-export function adrFlagsFor(nodes: NodeSchema[], edges: EdgeSchema[]): Map<string, string[]> {
-	const byId = new Map(nodes.map((n) => [n.id, n]));
-	const supersededAdrs = nodes.filter(
-		(n) => n.type === "adr" && n.status === "superseded",
-	);
-	if (supersededAdrs.length === 0) return new Map();
-	const supersededIds = new Set(supersededAdrs.map((n) => n.id));
-
-	const contextMembers = new Map<string, string[]>();
-	for (const n of nodes) {
-		if (!n.context || isKnowledgeType(n.type)) continue;
-		const list = contextMembers.get(n.context) ?? [];
-		list.push(n.id);
-		contextMembers.set(n.context, list);
-	}
-
-	const flags = new Map<string, string[]>();
-	const flag = (nodeId: string, msg: string) => {
-		const arr = flags.get(nodeId) ?? [];
-		if (!arr.includes(msg)) arr.push(msg);
-		flags.set(nodeId, arr);
-	};
-	for (const e of edges) {
-		if (e.type !== "decides" || !supersededIds.has(e.source)) continue;
-		const adr = byId.get(e.source);
-		const msg =
-			`ADR ${e.source}${adr?.label ? `（${adr.label}）` : ""}已 superseded` +
-			`${adr?.superseded_by ? `（由 ${adr.superseded_by} 接替）` : ""}——决策依据已过时，建议重审`;
-		const target = byId.get(e.target);
-		if (target?.type === "context") {
-			for (const memberId of contextMembers.get(e.target) ?? []) flag(memberId, msg);
-		} else {
-			flag(e.target, msg);
-		}
-	}
-	return flags;
 }

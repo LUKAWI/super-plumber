@@ -96,6 +96,19 @@ describe("f12 MCP 服务层完善", () => {
     expect((await query("b", ["missing"])).isError).toBe(true);
   });
 
+  it("同代际一次读取两侧邻居，CLI 和 MCP 返回一致", async () => {
+    const { graph, ...item } = parseBody(await client.callTool({
+      name: "graph_get_node", arguments: { id: "b", include_neighbors: "both" },
+    }));
+    expect(graph).toBe("t");
+    expect(item.neighbors_up).toEqual([{ id: "a", status: "pending" }]);
+    expect(item.neighbors_down).toEqual([{ id: "c", status: "pending" }]);
+    const cli = path.resolve("dist/cli/index.js");
+    expect(JSON.parse(execSync(`node "${cli}" get-node -i b --neighbors both --json`, {
+      cwd: tmpDir, encoding: "utf8",
+    }))).toEqual(item);
+  });
+
   it("SL-04 S2-8 graph_search 行为等价（走索引缓存后过滤语义不变）", async () => {
     const r = parseBody(
       await client.callTool({

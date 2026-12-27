@@ -33,7 +33,7 @@ import {
   type GoverningAdrsResult,
 } from "./domain.js";
 import { readClassNudge, fogGraduationNudge } from "./fog.js";
-import { buildGraphIndex, readGraphView } from "./index-service.js";
+import { readIndex, readGraphView } from "./index-service.js";
 
 // DEC-1（g080-approve-core）：review_flag 注入面（core 侧）。
 // 图级判定一次：图无明确 approved review 凭据 → ready_eligible 条目附 review_flag
@@ -107,7 +107,7 @@ export function buildClaimNudgePackage(
   rootDir: string,
   nodeId: string,
 ): ClaimNudgePackage {
-  const index = buildGraphIndex(rootDir, { useCache: true });
+  const index = readIndex(rootDir);
   const gov = governingAdrsFor(index.nodes, index.edges, nodeId);
   const pkg: ClaimNudgePackage = {};
   if (gov.current.length > 0 || gov.superseded.length > 0) {

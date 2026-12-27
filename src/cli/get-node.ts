@@ -10,8 +10,8 @@ export const getNodeCommand = defineCommand("get-node").alias("gn")
   .option("--also <ids>", "同一代际追加查询的节点 ID（逗号分隔，含主节点共至多 200 个）")
   .option("--json", "输出稳定 JSON（供脚本/agent 消费）")
   .option(
-    "--neighbors <up|down|none>",
-    "附加返回拓扑上游(up)/下游(down)相邻节点（紧凑字段，默认 none）",
+    "--neighbors <up|down|both|none>",
+    "附加返回拓扑上游(up)/下游(down)/双向(both)相邻节点（紧凑字段，默认 none）",
     "none",
   )
   .action((options: { id: string; neighbors: string; also?: string }, _cmd, ctx: RunContext) => {
@@ -23,11 +23,14 @@ export const getNodeCommand = defineCommand("get-node").alias("gn")
       if (!item.neighbors_down?.length) delete item.neighbors_down;
     }
     const renderText = ({ node, allowed_transitions: allowed, checkpoint_aggregate: cpAgg,
-      ready_gate: gate, governing_adrs: governing, requires_human, adr_flags }: typeof items[number]) => {
+      ready_gate: gate, governing_adrs: governing, requires_human, adr_flags, neighbors_up, neighbors_down }: typeof items[number]) => {
       ctx.out(`节点: ${node.id} (${node.label})`);
       ctx.out(`类型: ${node.type} | 层级: L${node.level} | 状态: ${node.status}`);
       ctx.out(`重试: ${node.attempts}/${node.max_attempts}${node.assigned_to ? ` | 执行者: ${node.assigned_to}` : ""}`);
       ctx.out(`合法转换: [${allowed.join(", ") || "无（终止态）"}]`);
+      for (const [label, list] of [["上游", neighbors_up], ["下游", neighbors_down]] as const) {
+        if (list?.length) ctx.out(label + ": " + list.map(n => n.id + "(" + n.status + ")").join(", "));
+      }
       if (cpAgg !== null) {
         ctx.out(`checkpoint 聚合: ${cpAgg} (${node.checkpoints!.length} 个)`);
       }

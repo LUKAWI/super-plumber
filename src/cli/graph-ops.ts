@@ -97,7 +97,7 @@ export const listGraphsCommand = defineCommand("list", { workspace: true }).alia
   .description("列举工作区全部图（或查指定图详情）")
   .argument("[name]", "图名（缺省列全部）")
   .option("--json", "输出稳定 JSON")
-  .action((name: string | undefined, options: { json?: boolean }, _cmd, ctx) => {
+  .action((name: string | undefined, _options: { json?: boolean }, _cmd, ctx) => {
     const wsRoot = process.cwd();
     const names = listGraphNames(wsRoot);
     if (names.length === 0) {

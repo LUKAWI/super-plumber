@@ -22,6 +22,15 @@ export { invalidateIndex, persistGraphIndex, type IndexSourceStamp } from "./ind
 // arch-c2：调度决策与旗标装配单源（自 index-service 分家；符号集与其不相交，
 // 桶文件可同时 re-export 两个模块而不撞名）
 export * from "./scheduler.js";
+
+// 聚合器在 core 内共享只读索引，包入口返回可独立修改、可持久化的公开副本。
+import { readSchedule as scheduleView } from "./scheduler.js";
+import { exposeIndex } from "./index-service.js";
+export function readSchedule(...args: Parameters<typeof scheduleView>) {
+  const view = scheduleView(...args);
+  return { ...view, index: exposeIndex(view.index) };
+}
+
 // arch-c2 层次归位：图目录定位（graphDirOf）与图摘要（summarize）自 cli/graph-ops
 // 下沉 core——MCP 不再引用 cli 层
 export * from "./graph-summary.js";
