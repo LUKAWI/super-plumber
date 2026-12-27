@@ -7,33 +7,30 @@ import {
   type Checkpoint,
   type Contract,
   GATE_EDGE_TYPES,
+  isKnowledgeType,
 } from "./types.js";
 import {
   readNode,
   writeNode,
-  writeNodeCore,
+  createEntityLocked,
   nodeFilePath,
-  addGraphRefLocked,
-  ensureGraphDir,
   withGraphLock,
 } from "./graph-io.js";
-import { transition } from "./state-machine.js";
+import { transition, allowedTransitionsFor, aggregateCheckpointStatus } from "./state-machine.js";
 import { withLockSync } from "./lock.js";
 import {
   assertCheckpointTransition,
   CHECKPOINT_STATUSES,
 } from "./checkpoint.js";
-import { listNodeFileNames } from "./schema.js";
-import { assertValidEntityId } from "./schema.js";
-import { buildGraphIndex } from "./index-service.js";
-import { governingAdrsFor } from "./domain.js";
+import { listNodeFileNames, assertValidEntityId } from "./schema.js";
+import { readIndex, type GraphIndex } from "./index-service.js";
+import { governingAdrsFor, buildAdrLookup, adrFlagsFor, requiresHuman } from "./domain.js";
 import { appendEvent } from "./eventlog.js";
 import { withGraphAmend } from "./amend.js";
 // arch-c1（C1）：NODE_NOT_FOUND / 门禁 / 非法转换 / 接替者缺失落机器可读 code
 import { ErrorCode, GraphError, nodeNotFound } from "./errors.js";
 import * as fs from "node:fs";
 import { toGraphDir } from "./graph-dir.js";
-import { invalidateIndex } from "./index-service.js";
 
 export { GATE_EDGE_TYPES } from "./types.js";
 
@@ -96,27 +93,7 @@ export function createNode(
           ...(params.checkpoints ? { checkpoints: params.checkpoints } : {}),
         };
         return withGraphLock(graphDir, () => {
-          // 与直接 graph-io 写入并发时仍在图锁内复查，避免覆盖同名实体。
-          if (fs.existsSync(nodeFilePath(graphDir, params.id))) {
-            throw new Error(`Node ${params.id} already exists`);
-          }
-          ensureGraphDir(graphDir);
-          let entityWritten = false;
-          try {
-            writeNodeCore(graphDir, node);
-            entityWritten = true;
-            if (opts.syncRef !== false) addGraphRefLocked(graphDir, "node", node.id);
-          } catch (error) {
-            if (entityWritten) {
-              try {
-                fs.rmSync(nodeFilePath(graphDir, node.id), { force: true });
-                invalidateIndex(graphDir);
-              } catch {
-                /* best-effort compensation */
-              }
-            }
-            throw error;
-          }
+          createEntityLocked(graphDir, node, opts.syncRef);
           appendEvent(graphDir, {
             actor: opts.actor ?? "unknown",
             kind: "node_created",
@@ -149,7 +126,7 @@ export function getGoverningAdrs(
   nodeId: string,
 ): ReturnType<typeof governingAdrsFor> {
   const graphDir = toGraphDir(rootDir);
-  const index = buildGraphIndex(graphDir, { useCache: true });
+  const index = readIndex(graphDir);
   return governingAdrsFor(index.nodes, index.edges, nodeId);
 }
 
@@ -176,35 +153,89 @@ export interface GateResult {
 
 export function checkReadyGate(rootDir: string, nodeId: string): GateResult {
   const graphDir = toGraphDir(rootDir);
-  const index = buildGraphIndex(graphDir, { useCache: true });
-  const sources = index.gateReverseAdj.get(nodeId) ?? [];
-  if (sources.length === 0) return { ok: true, unmet: [] };
+  const index = readIndex(graphDir);
+  // 真正的状态迁移仍直读前驱，不能复用先前的只读查询结果。
+  return gateFor(index, nodeId, (id) => {
+    try { return getNode(graphDir, id).status; }
+    catch { return "missing"; }
+  });
+}
 
-  // 前驱状态直读文件：不信任缓存内容（跨进程写入下保持门禁精确性）
-  const statuses = new Map<string, string>();
-  for (const src of sources) {
-    try {
-      statuses.set(src, getNode(graphDir, src).status);
-    } catch {
-      statuses.set(src, "missing");
+// 只有内部索引能进入下列缓存。状态变化时可继续复用同一组边的门控类型。
+const gateMaps = new WeakMap<GraphIndex["edges"], Map<string, Map<string, string>>>();
+function gateTypes(edges: GraphIndex["edges"]) {
+  let types = gateMaps.get(edges);
+  if (types) return types;
+  types = new Map();
+  for (const e of edges) {
+    if (!GATE_EDGE_TYPES.includes(e.type)) continue;
+    const sources = types.get(e.target) ?? new Map<string, string>();
+    if (!sources.has(e.source)) sources.set(e.source, e.type);
+    types.set(e.target, sources);
+  }
+  gateMaps.set(edges, types);
+  return types;
+}
+
+function gateFor(index: GraphIndex, id: string, statusOf: (id: string) => string): GateResult {
+  const unmet: GateUnmet[] = [];
+  for (const src of index.gateReverseAdj.get(id) ?? []) {
+    const status = statusOf(src);
+    if (status !== NodeStatus.Passed) {
+      unmet.push({ id: src, status, edgeType: gateTypes(index.edges).get(id)?.get(src) ?? "gate" });
     }
   }
-
-  const unmet: GateUnmet[] = [];
-  for (const src of sources) {
-    const status = statuses.get(src)!;
-    if (status === NodeStatus.Passed) continue;
-    // 仅未满足前驱需要 edgeType（错误路径才扫边，热路径保持 O(k)）
-    const edgeType =
-      index.edges.find(
-        (e) =>
-          e.source === src &&
-          e.target === nodeId &&
-          GATE_EDGE_TYPES.includes(e.type),
-      )?.type ?? "gate";
-    unmet.push({ id: src, status, edgeType });
-  }
   return { ok: unmet.length === 0, unmet };
+}
+
+const detailLookups = new WeakMap<GraphIndex, ReturnType<typeof createLookup>>();
+function createLookup(nodes: NodeSchema[], edges: GraphIndex["edges"]) {
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  return { byId, governing: buildAdrLookup(nodes, edges, byId) };
+}
+
+/** 每次调用重新核验源文件。批内按输入顺序复用同一代际的状态、门禁、邻居与 ADR。 */
+export function readNodeDetails(
+  rootDir: string,
+  ids: readonly string[],
+  neighbors = "none",
+  withFlags = false,
+) {
+  if (!ids.length || ids.length > 200) throw new Error("一次可查询 1 到 200 个节点");
+  for (const id of ids) assertValidEntityId("节点", id);
+  const dir = toGraphDir(rootDir);
+  // 单独查看知识顶点无须依赖其余实体是否可解析。
+  const single = ids.length === 1 && neighbors === "none" && !withFlags ? getNode(dir, ids[0]) : undefined;
+  const isolated = single && isKnowledgeType(single.type);
+  const index = isolated ? undefined : readIndex(dir);
+  const nodes = index?.nodes ?? [single!];
+  const edges = index?.edges ?? [];
+  let lookup = index && detailLookups.get(index);
+  if (!lookup) {
+    lookup = createLookup(nodes, edges);
+    if (index) detailLookups.set(index, lookup);
+  }
+  const { byId, governing } = lookup;
+  const statusOf = (id: string) => byId.get(id)?.status ?? "missing";
+  const compact = (list: string[] = []) => list.map((id) => ({ id, status: statusOf(id) }));
+  const flags = withFlags ? adrFlagsFor(nodes, edges) : undefined;
+  return ids.map((id) => {
+    const node = byId.get(id);
+    if (!node) throw nodeNotFound(id);
+    const knowledge = isKnowledgeType(node.type);
+    const gov = knowledge ? undefined : governing(id);
+    return {
+      node: structuredClone(node),
+      allowed_transitions: allowedTransitionsFor(node),
+      checkpoint_aggregate: node.checkpoints?.length ? aggregateCheckpointStatus(node.checkpoints) : null,
+      ...(requiresHuman(node.checkpoints) ? { requires_human: true } : {}),
+      ready_gate: knowledge ? { ok: true, unmet: [] } : gateFor(index!, id, statusOf),
+      ...(gov && (gov.current.length || gov.superseded.length) ? { governing_adrs: gov } : {}),
+      ...(neighbors === "up" || neighbors === "both" ? { neighbors_up: compact(index?.reverseAdj.get(id)) } : {}),
+      ...(neighbors === "down" || neighbors === "both" ? { neighbors_down: compact(index?.adjacency.get(id)) } : {}),
+      ...(flags?.has(id) ? { adr_flags: flags.get(id) } : {}),
+    };
+  });
 }
 
 export function updateNodeStatus(
@@ -439,19 +470,7 @@ export function updateExecutionReport(
 export function updateNodeContent(
   rootDir: string,
   id: string,
-  updates: Partial<
-    Pick<
-      NodeSchema,
-      | "plan"
-      | "expected_outcome"
-      | "checkpoints"
-      | "assigned_to"
-      | "label"
-      | "max_attempts"
-      | "contracts"
-      | "execution_report"
-    >
-  >,
+  updates: NodeUpdates,
   opts: { actor?: string; resetAttempts?: boolean } = {},
 ): NodeSchema {
   return withLockSync(rootDir, id, () => {
@@ -603,12 +622,7 @@ export function createAdr(
           { action: "add-node", target: id, actor: opts.actor },
           () => {
             return withGraphLock(graphDir, () => {
-              if (fs.existsSync(nodeFilePath(graphDir, id))) {
-                throw new Error(`Node ${id} already exists`);
-              }
-              ensureGraphDir(graphDir);
-              writeNodeCore(graphDir, node);
-              addGraphRefLocked(graphDir, "node", id);
+              createEntityLocked(graphDir, node);
               appendEvent(graphDir, {
                 actor: opts.actor ?? "unknown",
                 kind: "adr_created",
@@ -712,54 +726,21 @@ export interface NodeUpdateParams {
   reset_attempts?: boolean;
 }
 
-export function buildNodeUpdates(
-  node: NodeSchema,
-  params: NodeUpdateParams,
-): Partial<
-  Pick<
-    NodeSchema,
-    | "plan"
-    | "expected_outcome"
-    | "checkpoints"
-    | "assigned_to"
-    | "label"
-    | "max_attempts"
-    | "context"
-    | "boundary"
-    | "glossary"
-    | "contracts"
-    | "superseded_by"
-  >
-> {
-  const updates: Record<string, unknown> = {};
+type NodeUpdates = Partial<Pick<NodeSchema,
+  "plan" | "expected_outcome" | "checkpoints" | "assigned_to" | "label" | "max_attempts" |
+  "priority" | "context" | "boundary" | "glossary" | "contracts" | "superseded_by" | "execution_report"
+>>;
 
+export function buildNodeUpdates(node: NodeSchema, params: NodeUpdateParams): NodeUpdates {
+  const updates: NodeUpdates = {};
   if (params.plan_description !== undefined) {
-    updates.plan = {
-      ...(node.plan
-        ? {
-            input_from: node.plan.input_from,
-            output_to: node.plan.output_to,
-            required_context: node.plan.required_context,
-          }
-        : {}),
-      description: params.plan_description,
-    };
+    updates.plan = { ...node.plan, description: params.plan_description };
   }
-  if (params.clear_dod) {
+  if (params.clear_dod || params.add_dod?.length) {
+    const existing = params.clear_dod ? [] : node.expected_outcome?.definition_of_done ?? [];
     updates.expected_outcome = {
-      ...(node.expected_outcome
-        ? { quality_gates: node.expected_outcome.quality_gates }
-        : {}),
-      definition_of_done: [],
-    };
-  }
-  if (params.add_dod && params.add_dod.length > 0) {
-    const existing = node.expected_outcome?.definition_of_done ?? [];
-    updates.expected_outcome = {
-      ...(node.expected_outcome
-        ? { quality_gates: node.expected_outcome.quality_gates }
-        : {}),
-      definition_of_done: [...existing, ...params.add_dod],
+      ...node.expected_outcome,
+      definition_of_done: [...existing, ...(params.add_dod ?? [])],
     };
   }
   if (params.add_checkpoints && params.add_checkpoints.length > 0) {
@@ -803,21 +784,5 @@ export function buildNodeUpdates(
   if (params.superseded_by !== undefined) {
     updates.superseded_by = params.superseded_by;
   }
-  return updates as Partial<
-    Pick<
-      NodeSchema,
-      | "plan"
-      | "expected_outcome"
-      | "checkpoints"
-      | "assigned_to"
-      | "label"
-      | "max_attempts"
-      | "priority"
-      | "context"
-      | "boundary"
-      | "glossary"
-      | "contracts"
-      | "superseded_by"
-    >
-  >;
+  return updates;
 }

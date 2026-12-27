@@ -47,7 +47,6 @@ interface LockTarget {
 
 interface LockLease {
   raw: string;
-  token: string;
 }
 
 interface LockObservation {
@@ -94,8 +93,7 @@ function recordRaw(token: string): string {
  * 同目录 hard-link 操作。
  */
 function createExclusiveRecord(file: string, tokenPrefix: string): LockLease | null {
-  const token = nextToken(tokenPrefix);
-  const raw = recordRaw(token);
+  const raw = recordRaw(nextToken(tokenPrefix));
   const dir = path.dirname(file);
   const temp = path.join(
     dir,
@@ -109,7 +107,7 @@ function createExclusiveRecord(file: string, tokenPrefix: string): LockLease | n
       if (err?.code === "EEXIST") return null;
       throw err;
     }
-    return { raw, token };
+    return { raw };
   } finally {
     try {
       fs.unlinkSync(temp);
@@ -166,11 +164,7 @@ function inspect(file: string, now: number): LockObservation | null {
     process.kill(pid as number, 0);
   } catch (err: any) {
     if (err?.code === "ESRCH") return { raw, stale: true };
-    // EPERM means the process exists; other platform errors fall through to
-    // the timestamp fallback rather than making a destructive guess.
-    if (err?.code !== "EPERM") {
-      return { raw, stale: now - (at as number) > LOCK_STALE_MS };
-    }
+    // EPERM 或无法探测时仅按时间戳回收。
   }
   return { raw, stale: now - (at as number) > LOCK_STALE_MS };
 }
@@ -278,73 +272,56 @@ function acquire(target: LockTarget, waiter: LockLease | null): LockLease | null
   return lease;
 }
 
-export async function withLock<T>(
-  rootDir: string,
-  id: string,
-  fn: () => Promise<T> | T,
-  opts: { timeoutMs?: number } = {},
-): Promise<T> {
+// 两种入口只在轮询等待方式上不同。每次尝试持有独立的等待位，异常退出时一并清理。
+function pendingLock(rootDir: string, id: string, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const target = lockTarget(rootDir, id);
   fs.mkdirSync(path.dirname(target.file), { recursive: true });
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
   let waiter: LockLease | null = null;
-  try {
-    for (;;) {
-      const lease = acquire(target, waiter);
-      if (lease !== null) {
-        try {
-          return await withGraphDirTarget(rootDir, target.graphDir, fn);
-        } finally {
-          releaseFile(target, lease);
+  let lease: LockLease | null = null;
+  return {
+    dir: target.graphDir,
+    tryAcquire() {
+      for (;;) {
+        lease = acquire(target, waiter);
+        if (lease) return true;
+        if (Date.now() >= deadline) throw new LockTimeoutError(id);
+        const observation = inspect(target.file, Date.now());
+        if (!observation?.stale) {
+          waiter ??= registerWaiter(target);
+          return false;
         }
-      }
-      if (Date.now() >= deadline) throw new LockTimeoutError(id);
-      const observation = inspect(target.file, Date.now());
-      if (observation?.stale) {
         reclaimStale(target, observation);
-        continue;
       }
-      if (waiter === null) waiter = registerWaiter(target);
-      await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
-    }
+    },
+    release() {
+      try { if (lease) releaseFile(target, lease); }
+      finally { releaseWaiter(target, waiter); }
+    },
+  };
+}
+
+export async function withLock<T>(
+  rootDir: string, id: string, fn: () => Promise<T> | T, opts: { timeoutMs?: number } = {},
+): Promise<T> {
+  const lock = pendingLock(rootDir, id, opts.timeoutMs);
+  try {
+    while (!lock.tryAcquire()) await new Promise(resolve => setTimeout(resolve, LOCK_RETRY_MS));
+    return await withGraphDirTarget(rootDir, lock.dir, fn);
   } finally {
-    releaseWaiter(target, waiter);
+    lock.release();
   }
 }
 
 export function withLockSync<T>(
-  rootDir: string,
-  id: string,
-  fn: () => T,
-  opts: { timeoutMs?: number } = {},
+  rootDir: string, id: string, fn: () => T, opts: { timeoutMs?: number } = {},
 ): T {
-  const target = lockTarget(rootDir, id);
-  fs.mkdirSync(path.dirname(target.file), { recursive: true });
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const deadline = Date.now() + timeoutMs;
-  let waiter: LockLease | null = null;
+  const lock = pendingLock(rootDir, id, opts.timeoutMs);
   try {
-    for (;;) {
-      const lease = acquire(target, waiter);
-      if (lease !== null) {
-        try {
-          return withGraphDirTarget(rootDir, target.graphDir, fn);
-        } finally {
-          releaseFile(target, lease);
-        }
-      }
-      if (Date.now() >= deadline) throw new LockTimeoutError(id);
-      const observation = inspect(target.file, Date.now());
-      if (observation?.stale) {
-        reclaimStale(target, observation);
-        continue;
-      }
-      if (waiter === null) waiter = registerWaiter(target);
-      sleepSync(LOCK_RETRY_MS);
-    }
+    while (!lock.tryAcquire()) sleepSync(LOCK_RETRY_MS);
+    return withGraphDirTarget(rootDir, lock.dir, fn);
   } finally {
-    releaseWaiter(target, waiter);
+    lock.release();
   }
 }
 

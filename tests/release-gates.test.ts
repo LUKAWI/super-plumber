@@ -29,7 +29,8 @@ beforeAll(async () => {
     const source = fs.readFileSync(path.resolve(relativePath), "utf8").replace(/^#!.*\r?\n/, "");
     const fixture = path.join(moduleFixtureRoot, path.basename(relativePath));
     fs.writeFileSync(fixture, source);
-    return (await nativeImport(pathToFileURL(fixture).href)) as T;
+    // Windows 短目录名中的 ~ 会被编码为 %7E，Vitest 2.x 测试加载器按字面路径查找。
+    return (await nativeImport(pathToFileURL(fs.realpathSync.native(fixture)).href)) as T;
   };
   const versions = await load<ReleaseVersionModule>("scripts/release-version-check.mjs");
   const releaseTests = await load<ReleaseTestsModule>("scripts/run-release-tests.mjs");

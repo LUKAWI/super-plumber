@@ -88,12 +88,6 @@ export function assertEnum(
   }
 }
 
-/** 枚举字面量校验（自定义消息形状，如 approve/class 的 `仅允许 a | b（收到: x）`）：
- * 只收口抛错通道，消息由调用方按旧文案组装（零输出漂移）。 */
-export function assertEnumMsg(ok: boolean, message: string): void {
-  if (!ok) throw new CliUsageError(message);
-}
-
 export interface DefineCommandOpts {
   /**
    * 工作区级命令（init/switch/list/rename-graph/delete-graph/serve）：

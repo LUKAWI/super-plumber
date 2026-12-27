@@ -1,13 +1,11 @@
 // src/core/edge.ts
 import { type EdgeSchema, type EdgeType } from "./types.js";
 import {
-  writeEdgeCore,
+  createEntityLocked,
   readEdge,
   readNode,
   edgeFilePath,
   nodeFilePath,
-  addGraphRefLocked,
-  ensureGraphDir,
   withGraphLock,
 } from "./graph-io.js";
 import { listEdgeFileNames, assertValidEntityId } from "./schema.js";
@@ -15,7 +13,6 @@ import { withLocksSync } from "./lock.js";
 import { appendEvent } from "./eventlog.js";
 import { withGraphAmend } from "./amend.js";
 import { toGraphDir } from "./graph-dir.js";
-import { invalidateIndex } from "./index-service.js";
 import * as fs from "node:fs";
 
 export type CreateEdgeParams = {
@@ -69,28 +66,7 @@ export function createEdge(
           ...(params.rel_kind !== undefined ? { rel_kind: params.rel_kind } : {}),
         };
         return withGraphLock(graphDir, () => {
-          if (fs.existsSync(edgeFilePath(graphDir, params.id))) {
-            throw new Error(`Edge ${params.id} already exists`);
-          }
-          ensureGraphDir(graphDir);
-          let entityWritten = false;
-          try {
-            writeEdgeCore(graphDir, edge);
-            entityWritten = true;
-            if (opts.syncRef !== false) addGraphRefLocked(graphDir, "edge", edge.id);
-          } catch (error) {
-            // graph.yaml 写失败时补偿已发布的边文件，避免“边在磁盘但无引用”
-            // 或下一次重试被半成品占名；清理失败仍抛原始异常供上层处置。
-            if (entityWritten) {
-              try {
-                fs.rmSync(edgeFilePath(graphDir, edge.id), { force: true });
-                invalidateIndex(graphDir);
-              } catch {
-                /* best-effort compensation */
-              }
-            }
-            throw error;
-          }
+          createEntityLocked(graphDir, edge, opts.syncRef);
           appendEvent(graphDir, {
             actor: opts.actor ?? "unknown",
             kind: "edge_created",

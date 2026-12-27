@@ -5,11 +5,12 @@
 // index-service / snapshot 等低位模块直接依赖此处原语，不再经 parser 中转
 // （剪断 amend→parser、fog→parser、index-service→parser 回边）。
 //
-// 循环依赖说明：graph-io → index-service（writeGraphCore 写后 invalidateIndex）
+// 循环依赖说明：graph-io → index-service（writeGraphCore 写后 markIndexChanged）
 // 与 index-service → graph-io（readNode/readEdge 读原语）互为环，但两侧都只在
 // 函数体内调用对方导出，ESM 函数声明提升下安全（原 parser↔index-service 先例移位）。
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { writeTextAtomic } from "./atomic-write.js";
 import * as yaml from "js-yaml";
 import {
   type NodeSchema,
@@ -41,7 +42,7 @@ import {
   isWorkspaceNotInitialized,
 } from "./errors.js";
 // 循环依赖说明见文件头。fix_index_cache：写路径必须主动失效索引缓存。
-import { invalidateIndex } from "./index-service.js";
+import { markIndexChanged } from "./index-service.js";
 
 // ── A3 锁体系扩展（f7）：图级锁 ──
 // 实体锁（withLockSync(rootDir, id)）只串行化同一实体的读-改-写；
@@ -63,27 +64,6 @@ export function ensureGraphDir(rootDir: string): void {
   const g = toGraphDir(rootDir);
   fs.mkdirSync(path.join(g, NODES_DIR), { recursive: true });
   fs.mkdirSync(path.join(g, EDGES_DIR), { recursive: true });
-}
-
-let atomicWriteCounter = 0;
-
-function writeFileAtomic(file: string, content: string): void {
-  const dir = path.dirname(file);
-  fs.mkdirSync(dir, { recursive: true });
-  const temp = path.join(
-    dir,
-    `.${path.basename(file)}.${process.pid}.${++atomicWriteCounter}.tmp`,
-  );
-  try {
-    fs.writeFileSync(temp, content, "utf-8");
-    fs.renameSync(temp, file);
-  } finally {
-    try {
-      fs.unlinkSync(temp);
-    } catch {
-      /* rename 成功后临时路径已不存在 */
-    }
-  }
 }
 
 function enoent(file: string): Error & { code: string } {
@@ -118,9 +98,6 @@ function graphRefId(kind: "node" | "edge", file: string): string {
   }
   const id = file.slice(prefix.length, -".yaml".length);
   assertValidEntityId(kind === "node" ? "节点" : "边", id);
-  if (file !== `${prefix}${id}.yaml`) {
-    throw new Error(`非规范${kind === "node" ? "节点" : "边"}引用: "${file}"`);
-  }
   return id;
 }
 
@@ -133,45 +110,17 @@ function assertExistingEntityIdentity(
   rootDir: string,
   kind: "node" | "edge",
   id: string,
+  required = false,
 ): void {
   const file = kind === "node" ? nodeFilePath(rootDir, id) : edgeFilePath(rootDir, id);
   const res = kind === "node"
     ? loadNodeFile(rootDir, `${id}.yaml`)
     : loadEdgeFile(rootDir, `${id}.yaml`);
-  if (res.ok) {
-    if (res.data.id !== id) {
-      throw new Error(
-        `${kind === "node" ? "节点" : "边"}文件身份不一致: ${file} 内部 id="${res.data.id}"，文件名 id="${id}"`,
-      );
-    }
+  if (res.ok) return;
+  if (res.enoent) {
+    if (required) throw enoent(file);
     return;
   }
-  if (res.enoent) return; // 兼容先写 graph.yaml 引用、后落实体的旧工作流
-  throw new SchemaValidationError(
-    file,
-    res.issues,
-    `${file} schema 校验失败: ${formatIssues(res.issues)}`,
-  );
-}
-
-function assertEntityIdentityExists(
-  rootDir: string,
-  kind: "node" | "edge",
-  id: string,
-): void {
-  const file = kind === "node" ? nodeFilePath(rootDir, id) : edgeFilePath(rootDir, id);
-  const res = kind === "node"
-    ? loadNodeFile(rootDir, `${id}.yaml`)
-    : loadEdgeFile(rootDir, `${id}.yaml`);
-  if (res.ok) {
-    if (res.data.id !== id) {
-      throw new Error(
-        `${kind === "node" ? "节点" : "边"}文件身份不一致: ${file} 内部 id="${res.data.id}"，文件名 id="${id}"`,
-      );
-    }
-    return;
-  }
-  if (res.enoent) throw enoent(file);
   throw new SchemaValidationError(
     file,
     res.issues,
@@ -216,8 +165,8 @@ export function writeGraphCore(rootDir: string, graph: GraphSchema): void {
   assertWritable(GRAPH_FILE, validateGraph(graph));
   assertGraphReferenceBindings(rootDir, graph);
   const content = yaml.dump(graph, { indent: 2, lineWidth: 120 });
-  writeFileAtomic(path.join(toGraphDir(rootDir), GRAPH_FILE), content);
-  invalidateIndex(rootDir);
+  writeTextAtomic(path.join(toGraphDir(rootDir), GRAPH_FILE), content);
+  markIndexChanged(rootDir);
 }
 
 export function writeGraph(rootDir: string, graph: GraphSchema): void {
@@ -238,14 +187,7 @@ export function readNode(rootDir: string, id: string): NodeSchema {
   assertValidEntityId("节点", id); // loadNodeFile 以 id 拼文件名，先行拦截
   const graphDir = toGraphDir(rootDir);
   const res = loadNodeFile(graphDir, `${id}.yaml`);
-  if (res.ok) {
-    if (res.data.id !== id) {
-      throw new Error(
-        `节点文件身份不一致: ${nodeFilePath(graphDir, id)} 内部 id="${res.data.id}"，文件名 id="${id}"`,
-      );
-    }
-    return res.data;
-  }
+  if (res.ok) return res.data;
   if (res.enoent) throw enoent(nodeFilePath(graphDir, id));
   throw new SchemaValidationError(
     `nodes/${id}.yaml`,
@@ -258,8 +200,8 @@ export function writeNodeCore(rootDir: string, node: NodeSchema): void {
   assertWritable(`nodes/${node.id}.yaml`, validateNode(node));
   assertExistingEntityIdentity(rootDir, "node", node.id);
   const content = yaml.dump(node, { indent: 2, lineWidth: 120 });
-  writeFileAtomic(nodeFilePath(rootDir, node.id), content);
-  invalidateIndex(rootDir);
+  writeTextAtomic(nodeFilePath(rootDir, node.id), content);
+  markIndexChanged(rootDir);
 }
 
 export function writeNode(rootDir: string, node: NodeSchema): void {
@@ -320,7 +262,7 @@ function syncGraphRefLocked(
     list.splice(idx, 1);
   } else {
     // 创建引用是实体+graph.yaml 的一次事务的一部分，不能接受缺失或身份错配文件。
-    assertEntityIdentityExists(rootDir, kind, id);
+    assertExistingEntityIdentity(rootDir, kind, id, true);
     if (idx !== -1) return; // 已存在
     list.push({ file });
   }
@@ -372,14 +314,7 @@ export function readEdge(rootDir: string, id: string): EdgeSchema {
   assertValidEntityId("边", id);
   const graphDir = toGraphDir(rootDir);
   const res = loadEdgeFile(graphDir, `${id}.yaml`);
-  if (res.ok) {
-    if (res.data.id !== id) {
-      throw new Error(
-        `边文件身份不一致: ${edgeFilePath(graphDir, id)} 内部 id="${res.data.id}"，文件名 id="${id}"`,
-      );
-    }
-    return res.data;
-  }
+  if (res.ok) return res.data;
   if (res.enoent) throw enoent(edgeFilePath(graphDir, id));
   throw new SchemaValidationError(
     `edges/${id}.yaml`,
@@ -392,12 +327,40 @@ export function writeEdgeCore(rootDir: string, edge: EdgeSchema): void {
   assertWritable(`edges/${edge.id}.yaml`, validateEdge(edge));
   assertExistingEntityIdentity(rootDir, "edge", edge.id);
   const content = yaml.dump(edge, { indent: 2, lineWidth: 120 });
-  writeFileAtomic(edgeFilePath(rootDir, edge.id), content);
-  invalidateIndex(rootDir);
+  writeTextAtomic(edgeFilePath(rootDir, edge.id), content);
+  markIndexChanged(rootDir);
 }
 
 export function writeEdge(rootDir: string, edge: EdgeSchema): void {
   const graphDir = toGraphDir(rootDir);
   ensureGraphDir(graphDir);
   withGraphLock(graphDir, () => writeEdgeCore(graphDir, edge));
+}
+
+/** 调用方持有图锁。重复检查、文件发布和引用失败补偿必须覆盖普通节点、ADR 与边。 */
+export function createEntityLocked(
+  dir: string,
+  entity: NodeSchema | EdgeSchema,
+  syncRef = true,
+): void {
+  const kind = "source" in entity ? "edge" : "node";
+  const file = kind === "node" ? nodeFilePath(dir, entity.id) : edgeFilePath(dir, entity.id);
+  if (fs.existsSync(file)) {
+    throw new Error(`${kind === "node" ? "Node" : "Edge"} ${entity.id} already exists`);
+  }
+  ensureGraphDir(dir);
+  if ("source" in entity) writeEdgeCore(dir, entity);
+  else writeNodeCore(dir, entity);
+  if (!syncRef) return;
+  try {
+    addGraphRefLocked(dir, kind, entity.id);
+  } catch (error) {
+    try {
+      fs.rmSync(file, { force: true });
+      markIndexChanged(dir);
+    } catch {
+      /* 补偿失败仍向调用者报告原始错误 */
+    }
+    throw error;
+  }
 }

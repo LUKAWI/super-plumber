@@ -10,15 +10,17 @@ export const eventsCommand = defineCommand("events")
   .description("查看事件日志（创建/删除/状态流转/裁决/快照/回滚/force 越权/attempts 重置）")
   .option("-n, --node <id>", "只看指定节点的事件")
   .option("-k, --kind <kind>", "只看指定类型（node_status/force_override/attempts_reset/...）")
-  .option("--last <n>", "只显示最近 N 条", "50")
+  .option("--actor <name>", "按事件 actor 精确匹配")
+  .option("--edge <id>", "只看指定边的事件")
+  .option("--last <n>", "只显示最近 N 条匹配事件，0 表示全部", "50")
   .option("--json", "JSON 输出")
-  .action((options: { node?: string; kind?: string; last: string }, _cmd, ctx: RunContext) => {
-    const last = coerceInt("--last", options.last, { def: 50, min: 0 });
-    const all = readEvents(ctx.rootDir, {
+  .action((options: { node?: string; kind?: string; actor?: string; edge?: string; last: string }, _cmd, ctx: RunContext) => {
+    const last = coerceInt("--last", options.last, { def: 50, min: 0, max: Number.MAX_SAFE_INTEGER });
+    const events = readEvents(ctx.rootDir, {
+      last, actor: options.actor, edge: options.edge,
       ...(options.node ? { node: options.node } : {}),
       ...(options.kind ? { kind: options.kind } : {}),
     });
-    const events = all.slice(-last);
 
     ctx.emit(
       () => events,

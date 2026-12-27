@@ -5,10 +5,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { listGraphNames } from "./graph-dir.js";
-import { graphDirOf, summarize } from "./graph-summary.js";
-import { buildGraphIndex } from "./index-service.js";
-import { governingAdrsFor } from "./domain.js";
-import { computeNextActions, type NextActionsResult } from "./scheduler.js";
+import { graphDirOf } from "./graph-summary.js";
+import { buildAdrLookup, type GoverningAdrsResult } from "./domain.js";
+import { readSchedule, type NextActionsResult } from "./scheduler.js";
 import { isKnowledgeType } from "./types.js";
 
 export type WorkspaceNextActionsEntry = {
@@ -19,23 +18,19 @@ export type WorkspaceNextActionsEntry = {
 /** 多图工作区只读前沿聚合；结果保留图名标签，绝不改变 active 图。 */
 export function computeNextActionsAll(
   wsRoot: string,
-  opts: Parameters<typeof computeNextActions>[1] = {},
+  opts: Parameters<typeof readSchedule>[1] = {},
 ): WorkspaceNextActionsEntry[] {
   return listGraphNames(wsRoot).map((name) => {
-    const dir = graphDirOf(wsRoot, name);
-    return {
-      graph: name,
-      label: summarize(wsRoot, name).label,
-      ...computeNextActions(dir, opts),
-    };
+    const { label, next } = readSchedule(graphDirOf(wsRoot, name), opts);
+    return { graph: name, label: label ?? name, ...next };
   });
 }
 
 export interface SurveyAdrConflict {
   node_id: string;
   node_label: string;
-  current: ReturnType<typeof governingAdrsFor>["current"];
-  superseded: ReturnType<typeof governingAdrsFor>["superseded"];
+  current: GoverningAdrsResult["current"];
+  superseded: GoverningAdrsResult["superseded"];
   action: string;
 }
 
@@ -61,15 +56,15 @@ export interface WorkspaceSurveyReport {
  */
 export function surveyWorkspace(
   wsRoot: string,
-  opts: Parameters<typeof computeNextActions>[1] = {},
+  opts: Parameters<typeof readSchedule>[1] = {},
 ): WorkspaceSurveyReport {
   const graphs: SurveyGraph[] = listGraphNames(wsRoot).map((name) => {
-    const dir = graphDirOf(wsRoot, name);
-    const next = computeNextActions(dir, opts);
-    const index = buildGraphIndex(dir, { useCache: true });
+    const { next, index, label } = readSchedule(graphDirOf(wsRoot, name), opts);
+    const lookup = buildAdrLookup(index.nodes, index.edges);
     const conflicts: SurveyAdrConflict[] = [];
-    for (const node of index.nodes.filter((n) => !isKnowledgeType(n.type))) {
-      const governing = governingAdrsFor(index.nodes, index.edges, node.id);
+    for (const node of index.nodes) {
+      if (isKnowledgeType(node.type)) continue;
+      const governing = lookup(node.id);
       if (governing.current.length <= 1 && governing.superseded.length === 0) continue;
       const reasons: string[] = [];
       if (governing.current.length > 1) reasons.push("多个 current ADR 同时管辖");
@@ -84,7 +79,7 @@ export function surveyWorkspace(
     }
     return {
       graph: name,
-      label: summarize(wsRoot, name).label,
+      label: label ?? name,
       blocked: next.blocked,
       stale: next.stale_running,
       adr_conflicts: conflicts,

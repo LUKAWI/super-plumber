@@ -5,42 +5,12 @@ import {
   AdrStatus,
   EdgeType,
   NodeType,
-  isKnowledgeType,
   type Checkpoint,
   type NodeSchema,
   type EdgeSchema,
 } from "./types.js";
 
-// ── map 派生 ──
-
-export type MapKind = "workflow" | "domain";
-
-/** 顶点所属 map：知识类型→domain，工作流类型→workflow（按类型派生，无新字段） */
-export function nodeMapOf(node: Pick<NodeSchema, "type">): MapKind {
-  return isKnowledgeType(node.type) ? "domain" : "workflow";
-}
-
-/** 从节点集派生两个 map 视图（图是真相源，map 是视图） */
-export function deriveMaps(nodes: NodeSchema[]): Record<MapKind, NodeSchema[]> {
-  const workflow: NodeSchema[] = [];
-  const domain: NodeSchema[] = [];
-  for (const n of nodes) (nodeMapOf(n) === "domain" ? domain : workflow).push(n);
-  return { workflow, domain };
-}
-
-/**
- * 边可见性规则（Web UI map 过滤架构的核心约束）：
- * 一条边可见 ⇔ 它两端顶点所属的 map 都被激活。
- * decides 边连接 domain(adr) 与 workflow 节点 → 只在叠加视图出现（天然推导，无需特判）。
- */
-export function edgeMapsOf(edge: EdgeSchema, byId: Map<string, NodeSchema>): MapKind[] {
-  const kinds = new Set<MapKind>();
-  const s = byId.get(edge.source);
-  const t = byId.get(edge.target);
-  if (s) kinds.add(nodeMapOf(s));
-  if (t) kinds.add(nodeMapOf(t));
-  return [...kinds];
-}
+export { nodeMapOf, deriveMaps, edgeMapsOf, adrFlagsFor, type MapKind } from "../shared/graph-view.js";
 
 // ── 六条领域校验规则 ──
 
@@ -160,8 +130,10 @@ export function validateDomainRules(
     }
   }
 
+  const deciding = new Set<string>();
   // 4. relates 边任一端非 context 顶点 → error（relates 仅限 context↔context）
   for (const e of edges) {
+    if (e.type === EdgeType.Decides) deciding.add(e.source);
     if (e.type !== EdgeType.Relates) continue;
     for (const end of [e.source, e.target]) {
       if (!isContext(end)) {
@@ -176,8 +148,7 @@ export function validateDomainRules(
   // 5. 孤儿 ADR → warning（无 decides 出边 = 决策没有挂接到它管辖的对象，传播链断裂）
   for (const n of nodes) {
     if (n.type !== NodeType.Adr) continue;
-    const hasDecides = edges.some((e) => e.type === EdgeType.Decides && e.source === n.id);
-    if (!hasDecides) {
+    if (!deciding.has(n.id)) {
       issues.push({
         level: "warning",
         message: `ADR ${n.id} 是孤儿（无 decides 出边）——决策未挂接到它管辖的节点/context，superseded 时无法传播`,
@@ -226,78 +197,41 @@ export function governingAdrsFor(
   edges: EdgeSchema[],
   nodeId: string,
 ): GoverningAdrsResult {
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  const node = byId.get(nodeId);
-  if (!node) return { current: [], superseded: [] };
-  const targets = new Set<string>([nodeId]);
-  if (node.context) targets.add(node.context);
-
-  const current: GoverningAdrRef[] = [];
-  const superseded: SupersededAdrRef[] = [];
-  const seen = new Set<string>();
-  for (const e of edges) {
-    if (e.type !== EdgeType.Decides || !targets.has(e.target)) continue;
-    if (seen.has(e.source)) continue;
-    seen.add(e.source);
-    const adr = byId.get(e.source);
-    if (!adr || adr.type !== NodeType.Adr) continue;
-    if (adr.status === AdrStatus.Superseded) {
-      superseded.push({ id: adr.id, title: adr.label, superseded_by: adr.superseded_by });
-    } else {
-      current.push({ id: adr.id, title: adr.label });
-    }
-  }
-  const byIdOrder = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
-  current.sort(byIdOrder);
-  superseded.sort(byIdOrder);
-  return { current, superseded };
+  return buildAdrLookup(nodes, edges)(nodeId);
 }
 
-/**
- * adr_flags 预计算（computeNextActions 用）：工作流节点 → "决策依据已过时" 警告列表。
- * 传播语义：superseded 的 ADR 经 decides 边把它管辖的节点（或整个 context 的成员）
- * 打上 ⚠️——这是一等顶点相对纯文件的核心差异化价值。
- */
-export function adrFlagsFor(
-  nodes: NodeSchema[],
-  edges: EdgeSchema[],
-): Map<string, string[]> {
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  const supersededAdrs = nodes.filter(
-    (n) => n.type === NodeType.Adr && n.status === AdrStatus.Superseded,
-  );
-  if (supersededAdrs.length === 0) return new Map();
-  const supersededIds = new Set(supersededAdrs.map((n) => n.id));
-
-  // context → 成员节点（decides 打在 context 上时传播给全体成员）
-  const contextMembers = new Map<string, string[]>();
-  for (const n of nodes) {
-    if (!n.context || isKnowledgeType(n.type)) continue;
-    const list = contextMembers.get(n.context) ?? [];
-    list.push(n.id);
-    contextMembers.set(n.context, list);
-  }
-
-  const flags = new Map<string, string[]>();
-  const flag = (nodeId: string, msg: string) => {
-    const arr = flags.get(nodeId) ?? [];
-    if (!arr.includes(msg)) arr.push(msg);
-    flags.set(nodeId, arr);
-  };
+/** 每图建一次反向 decides 索引，查询只访问节点及其 context 的管辖来源。 */
+export function buildAdrLookup(nodes: NodeSchema[], edges: EdgeSchema[], byId = new Map(nodes.map(n => [n.id, n]))) {
+  const sources = new Map<string, string[]>();
   for (const e of edges) {
-    if (e.type !== EdgeType.Decides || !supersededIds.has(e.source)) continue;
-    const adr = byId.get(e.source);
-    const msg =
-      `ADR ${e.source}${adr?.label ? `（${adr.label}）` : ""}已 superseded` +
-      `${adr?.superseded_by ? `（由 ${adr.superseded_by} 接替）` : ""}——决策依据已过时，建议重审`;
-    const target = byId.get(e.target);
-    if (target?.type === NodeType.Context) {
-      for (const memberId of contextMembers.get(e.target) ?? []) flag(memberId, msg);
-    } else {
-      flag(e.target, msg);
-    }
+    if (e.type !== EdgeType.Decides) continue;
+    const ids = sources.get(e.target);
+    if (ids) ids.push(e.source);
+    else sources.set(e.target, [e.source]);
   }
-  return flags;
+  return (nodeId: string): GoverningAdrsResult => {
+    const node = byId.get(nodeId);
+    if (!node) return { current: [], superseded: [] };
+    const current: GoverningAdrRef[] = [];
+    const superseded: SupersededAdrRef[] = [];
+    const ids = new Set(sources.get(nodeId));
+    if (node.context) {
+      for (const id of sources.get(node.context) ?? []) ids.add(id);
+    }
+    for (const id of ids) {
+      const adr = byId.get(id);
+      if (!adr || adr.type !== NodeType.Adr) continue;
+      if (adr.status === AdrStatus.Superseded) {
+        superseded.push({ id: adr.id, title: adr.label, superseded_by: adr.superseded_by });
+      } else {
+        current.push({ id: adr.id, title: adr.label });
+      }
+    }
+    const byIdOrder = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
+    current.sort(byIdOrder);
+    superseded.sort(byIdOrder);
+    return { current, superseded };
+  };
 }
 
 // ── F06（0.9.1 渐进审批）：requires_human 派生标注 ──

@@ -98,7 +98,7 @@ graph add-edge -i <eid> -s <源id> -t <目标id> --type depends_on \
 # 〔已校〕contract 写前校验形状（不符整批拒绝落盘）：consumed_by 须为 [{artifact, used_as}] 对象数组（裸字符串拒绝）；validation 须为对象（如 {"criteria":".."}）
 
 # 读单节点：返回 node 全文 + allowed_transitions + checkpoint_aggregate + ready_gate（+ governing_adrs）
-graph get-node -i <id> --json [--neighbors up|down|none]
+graph get-node -i <id> --json [--neighbors up|down|both|none] [--also id2,id3]
 
 # 改节点内容的全部参数（实测）
 graph update-node -i <id> [--plan-desc <text>] [--add-dod <item>]×N [--clear-dod] \
@@ -412,6 +412,8 @@ pending → ready → running → passed
 
 MCP 各节点类型的合法转换可用 `graph_get_node` 的 `allowed_transitions` 字段直读；`ready_gate` 直读前置是否满足。
 
+使用 `--neighbors both` 或 `include_neighbors: "both"` 可同时取上游和下游。批量读示例为 `graph get-node -i a --also b,c --neighbors up --json` 或 `graph_get_node {"id":"a","also":["b","c"],"include_neighbors":"up"}`。一次最多 200 个节点，使用同一份索引，`items` 按输入顺序保留重复项。任一 ID 无效或缺失时整批报错。省略追加参数时仍返回单个节点详情。
+
 ### 5.2 三条硬规则（全文）
 
 **规则 1 · ready 门禁**：`pending → ready` 与 `ready → running` 校验所有门控入边（depends_on / validates / fan_in / fan_out）的前驱必须全部 passed。不满足时报错点名前驱（如 `Node b 前置未满足: [a(pending, via depends_on)]`）——这是保护不是 bug，修正依赖顺序。`--force` 仅人类运维（CLI 通道；MCP 一律协议级拒绝），使用即写 force_override 审计。
@@ -445,7 +447,7 @@ MCP 各节点类型的合法转换可用 `graph_get_node` 的 `allowed_transitio
 |------|------|---------|
 | `init` / `i` | 初始化图 / 旧仓库迁移 | `[name]`（新仓库必填）、`-l <label>`、`--class quick/standard/program`（0.9.0 预设）、`-f/--force` |
 | `create-node` / `cn` | 建节点（可带全压缩包） | `-i -l -t --level --priority --context --assigned-to --plan-desc --dod ×N`〔已校：无 --max-attempts、新增 --priority/--context〕 |
-| `get-node` / `gn` | 读节点全文+合法转换+门禁 | `-i --json --neighbors up/down/none` |
+| `get-node` / `gn` | 读节点全文+合法转换+门禁 | `-i --json --neighbors up/down/both/none --also id2,id3` |
 | `add-edge` / `ae` | 建边（校验端点存在） | `-i -s -t --type --rel-kind --contract` |
 | `status` / `s` | 图状态总览 | `--json` |
 | `export` / `x` | 导出（Mermaid/领域文档；顶点形状/边样式/文件头约定见 §2.5；mermaid 默认按 level 分期带 subgraph 分组） | `--mermaid --docs --adr-dir --ctx-dir -o --levels <1,2> --band-name <level>=<名>`〔已校：--docs 及目录参数；0.8.1 增 --levels/--band-name，--docs 增发 DECISIONS.md〕 |
@@ -455,7 +457,7 @@ MCP 各节点类型的合法转换可用 `graph_get_node` 的 `allowed_transitio
 | `delete-node` / `dn` | 软删除节点（理由是凭据非拒绝条件） | `-i --cascade --reason <text>`〔已校：--reason 0.8.1 增，进 .deleted.yaml 归档与 node_deleted 事件〕 |
 | `delete-edge` / `de` | 软删除边 | `-i` |
 | `validate` / `v` | 结构完整性校验 | `--json` |
-| `rebuild` / `rb` | 重建 index 派生索引 | — |
+| `rebuild` / `rb` | 重建完整 graph.json、meta.json 和 topology.dot | — |
 | `update-status` / `us` | 状态流转（门禁+次数拦截） | `-i -s --claim-by --force`(仅人类) |
 | `reclaim` / `rc` | 回收死认领 running→pending | `-i --by` |
 | `update-node` / `un` | 编辑节点内容全家桶 | 见 §2.3 参数清单 |
@@ -467,7 +469,7 @@ MCP 各节点类型的合法转换可用 `graph_get_node` 的 `allowed_transitio
 | `snapshots` / `sps` | 快照列表 | `--json` |
 | `diff` / `d` | 拓扑差异对比 | `--from --to --json` |
 | `rollback` / `rol` | 回滚快照（必须确认） | `<snapshot-id> --confirm --design-only` |
-| `events` | 审计事件日志 | `-n/--node -k/--kind --last`(默认50) `--json` |
+| `events` | 审计事件日志 | `-n/--node -k/--kind --actor --edge` 精确匹配，多个条件取交集，再取 `--last` 条（默认 50，0 表示全部），可选 `--json` |
 | `adr` | ADR 组命令 | `create(-t -d -b -o -w -c)` / `accept -i` / `supersede -i --by` / `list -s` |
 | `switch` / `sw` | 切换工作区默认图（写 .graph/active） | `[name]`〔已校：新增〕 |
 | `list` / `ls` | 列举工作区全部图/详情 | `[name] --json`〔已校：新增〕 |
@@ -479,7 +481,7 @@ MCP 各节点类型的合法转换可用 `graph_get_node` 的 `allowed_transitio
 | 分组 | 工具 | 用途 | 注意 |
 |------|------|------|------|
 | 调度 | `graph_get_next_actions` | 规划循环首选，一次返回五桶 | stale_ms 缺省基线 30 分钟（requires_human ×8=4h，显式传值优先）；桶上限 limit=100；支持 assigned_to 过滤；0.9.1 起条目带 requires_human/waiting_human 与 class_nudge/fog_graduation_nudge 零门禁提示；0.9.3 起死节点条目带 attempts_exhausted/fallback_routes（adr_0017） |
-| 读 | `graph_get_node` | 节点全文+allowed_transitions+checkpoint_aggregate+ready_gate(+governing_adrs) | include_neighbors up/down |
+| 读 | `graph_get_node` | 节点全文+allowed_transitions+checkpoint_aggregate+ready_gate(+governing_adrs) | include_neighbors up/down/both/none，also 可追加 1–199 个 ID |
 | 读 | `graph_get_graph` | 图拓扑+邻接（索引缓存） | 默认 summary 紧凑模式；full 用 offset/limit 分页（页默认200） |
 | 读 | `graph_traverse` | DFS 遍历邻居 | direction/max_depth（默认3、上限50）/max_nodes；返回 nodes+truncated+truncated_by_depth+truncated_by_nodes（IL-003：深度截断与节点数截断分别如实上报，truncated=任一发生；深链图一次到末端传足 max_depth，或从更远起点/汇聚点分段遍历） |
 | 读 | `graph_search` | 按 query/status/type/assigned_to/level 过滤 | 返回 total+nodes（紧凑字段） |
@@ -499,7 +501,7 @@ MCP 各节点类型的合法转换可用 `graph_get_node` 的 `allowed_transitio
 | 写·执行 | `graph_reclaim_node` | 回收死认领 running→pending | 只对 running 生效 |
 | 版本 | `graph_snapshot` / `graph_diff` / `graph_rollback` | 快照/差异/回滚 | rollback 必须 confirm:true |
 | 图管理 | `graph_validate` | 结构校验 | 〔已校：新增〕 |
-| 图管理 | `graph_events` | 审计日志查询（kind/node/last 过滤） | 〔已校：新增〕 |
+| 图管理 | `graph_events` | 审计日志查询（kind/node/actor/edge 精确匹配，多个条件取交集） | last 取最近 1–1000 条，省略时返回全部。total 为截断前匹配数，count 为返回数，按写入顺序排列 |
 | 图管理 | `graph_switch` | 切换本 MCP 进程的目标图（类 git branch） | 〔已校：新增〕不动 .graph/active，进程重启回落 |
 | 图管理 | `graph_list_graphs` | 列举工作区全部图/详情 | 〔已校：新增〕init/trash/export --docs 刻意无 MCP 通道，走 CLI |
 

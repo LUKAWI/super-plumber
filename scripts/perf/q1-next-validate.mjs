@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { writeFixture } from "./fixture.mjs";
 import { performance } from "node:perf_hooks";
 import { buildGraphIndex, resetIndexCache } from "../../dist/core/index-service.js";
 import { computeNextActions } from "../../dist/core/graph.js";
@@ -141,51 +142,17 @@ function checkReport(index5k, scales) {
   return { enabled: check, ok: !check || failures.length === 0, failures };
 }
 
-function writeFixture(root, nodeCount, withEdges) {
-  const graphDir = path.join(root, ".graph");
-  const nodeDir = path.join(graphDir, "nodes");
-  const edgeDir = path.join(graphDir, "edges");
-  fs.mkdirSync(nodeDir, { recursive: true });
-  fs.mkdirSync(edgeDir, { recursive: true });
-  const nodeRefs = [];
-  const edgeRefs = [];
-  const stamp = "2026-01-01T00:00:00.000Z";
-  for (let i = 0; i < nodeCount; i++) {
-    const id = `n${String(i).padStart(5, "0")}`;
-    nodeRefs.push(`  - file: nodes/${id}.yaml`);
-    fs.writeFileSync(path.join(nodeDir, `${id}.yaml`), [
-      `id: ${id}`, "type: task", `label: Node ${i}`, "level: 1", "status: pending",
-      "attempts: 0", "max_attempts: 3", `created_at: '${stamp}'`, `updated_at: '${stamp}'`, "",
-    ].join("\n"));
-    if (withEdges && i > 0) {
-      const previous = `n${String(i - 1).padStart(5, "0")}`;
-      const edge = `e${String(i - 1).padStart(5, "0")}`;
-      edgeRefs.push(`  - file: edges/${edge}.yaml`);
-      fs.writeFileSync(path.join(edgeDir, `${edge}.yaml`), [
-        `id: ${edge}`, `source: ${previous}`, `target: ${id}`, "type: depends_on", "",
-      ].join("\n"));
-    }
-  }
-  fs.writeFileSync(path.join(graphDir, "graph.yaml"), [
-    "id: q1-benchmark", "version: 1.0.0", `label: Q1 deterministic ${nodeCount}`,
-    "entry:", "  description: benchmark entry", "  defined_by: human", "  level: 0",
-    "exit:", "  description: benchmark exit", "  acceptance_criteria:", "    - deterministic",
-    "  defined_by: human", "  level: 0", "nodes:", ...nodeRefs, "edges:", ...edgeRefs, "",
-  ].join("\n"));
-  return graphDir;
-}
-
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "super-plumber-q1-"));
 try {
   const indexRoot = path.join(tempRoot, "index-5k");
-  const indexDir = writeFixture(indexRoot, 5_000, false);
+  const indexDir = await writeFixture(indexRoot, 5_000, false);
   resetIndexCache();
   const indexColdMs = measure(() => buildGraphIndex(indexDir, { useCache: true }));
 
   const scales = [];
   for (const nodes of sizes) {
     const root = path.join(tempRoot, `scale-${nodes}`);
-    const graphDir = writeFixture(root, nodes, true);
+    const graphDir = await writeFixture(root, nodes, true);
     resetIndexCache();
     buildGraphIndex(graphDir, { useCache: true });
     computeNextActions(graphDir);

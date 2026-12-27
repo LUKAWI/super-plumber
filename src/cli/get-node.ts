@@ -1,63 +1,40 @@
 // src/cli/get-node.ts — arch-c1（C1）全迁：flags 声明 + 纯渲染，错误/图解析/JSON
 // 切换归 runner。原 isNodeNotFound 三副本之一已删——NODE_NOT_FOUND 由 core 落码、
 // runner 单源渲染 `节点不存在: <id>`（本文件不再持有错误分类逻辑）。
-import { getNode, checkReadyGate, getGoverningAdrs } from "../core/node.js";
-import { buildClaimNudgePackage } from "../core/scheduler.js";
-import { buildGraphIndex } from "../core/graph.js";
-import { allowedTransitionsFor, aggregateCheckpointStatus } from "../core/state-machine.js";
-import { requiresHuman } from "../core/domain.js";
-import { isKnowledgeType } from "../core/types.js";
+import { readNodeDetails } from "../core/node.js";
 import { defineCommand, type RunContext } from "./runner.js";
 
 export const getNodeCommand = defineCommand("get-node").alias("gn")
-  .description("读取单个节点全部内容（解压压缩包）+ 合法转换 + 门禁状态")
+  .description("读取节点全部内容（解压压缩包）+ 合法转换 + 门禁状态")
   .requiredOption("-i, --id <id>", "节点 ID")
+  .option("--also <ids>", "同一代际追加查询的节点 ID（逗号分隔，含主节点共至多 200 个）")
   .option("--json", "输出稳定 JSON（供脚本/agent 消费）")
   .option(
-    "--neighbors <up|down|none>",
-    "附加返回拓扑上游(up)/下游(down)相邻节点（紧凑字段，默认 none）",
+    "--neighbors <up|down|both|none>",
+    "附加返回拓扑上游(up)/下游(down)/双向(both)相邻节点（紧凑字段，默认 none）",
     "none",
   )
-  .action((options: { id: string; neighbors: string }, _cmd, ctx: RunContext) => {
-    const rootDir = ctx.rootDir;
-    const node = getNode(rootDir, options.id);
-    const allowed = allowedTransitionsFor(node);
-    const gate = isKnowledgeType(node.type)
-      ? { ok: true, unmet: [] }
-      : checkReadyGate(rootDir, node.id);
-    const cpAgg = node.checkpoints?.length
-      ? aggregateCheckpointStatus(node.checkpoints)
-      : null;
-    // v0.5：管辖 ADR（context/adr 知识顶点不适用）
-    const governing = isKnowledgeType(node.type)
-      ? { current: [], superseded: [] }
-      : getGoverningAdrs(rootDir, node.id);
-
-    // 拓扑邻居（基于索引缓存，无全图扫描）
-    let neighborsUp: { id: string; status: string }[] = [];
-    let neighborsDown: { id: string; status: string }[] = [];
-    if (options.neighbors === "up" || options.neighbors === "down") {
-      const index = buildGraphIndex(rootDir, { useCache: true });
-      const statusOf = new Map(index.nodes.map((n) => [n.id, n.status]));
-      const compact = (ids: string[]) =>
-        ids.map((nid) => ({ id: nid, status: statusOf.get(nid) ?? "missing" }));
-      if (options.neighbors === "up") {
-        neighborsUp = compact(index.reverseAdj.get(node.id) ?? []);
-      } else {
-        neighborsDown = compact(index.adjacency.get(node.id) ?? []);
-      }
+  .action((options: { id: string; neighbors: string; also?: string }, _cmd, ctx: RunContext) => {
+    const ids = [options.id, ...(options.also?.split(",").map((id) => id.trim()) ?? [])];
+    const items = readNodeDetails(ctx.rootDir, ids, options.neighbors, !ctx.json);
+    // CLI 历史约定是省略空邻居，MCP 则保留空数组。
+    for (const item of items) {
+      if (!item.neighbors_up?.length) delete item.neighbors_up;
+      if (!item.neighbors_down?.length) delete item.neighbors_down;
     }
-
-    // 纯格式化函数：人读面（runner 负责输出通道与错误渲染）
-    const renderText = () => {
+    const renderText = ({ node, allowed_transitions: allowed, checkpoint_aggregate: cpAgg,
+      ready_gate: gate, governing_adrs: governing, requires_human, adr_flags, neighbors_up, neighbors_down }: typeof items[number]) => {
       ctx.out(`节点: ${node.id} (${node.label})`);
       ctx.out(`类型: ${node.type} | 层级: L${node.level} | 状态: ${node.status}`);
       ctx.out(`重试: ${node.attempts}/${node.max_attempts}${node.assigned_to ? ` | 执行者: ${node.assigned_to}` : ""}`);
       ctx.out(`合法转换: [${allowed.join(", ") || "无（终止态）"}]`);
+      for (const [label, list] of [["上游", neighbors_up], ["下游", neighbors_down]] as const) {
+        if (list?.length) ctx.out(label + ": " + list.map(n => n.id + "(" + n.status + ")").join(", "));
+      }
       if (cpAgg !== null) {
         ctx.out(`checkpoint 聚合: ${cpAgg} (${node.checkpoints!.length} 个)`);
       }
-      if (requiresHuman(node.checkpoints)) {
+      if (requires_human) {
         ctx.out(`🧑 requires_human: 存在 verifier=human 的未完成 checkpoint（等真人处理，勿代签）`);
       }
       if (!gate.ok) {
@@ -67,14 +44,10 @@ export const getNodeCommand = defineCommand("get-node").alias("gn")
             .join(", ")}`,
         );
       }
-      if (governing.current.length > 0) {
+      if (governing?.current.length) {
         ctx.out(`📖 管辖 ADR（claim 后必读）: ${governing.current.map((g) => `${g.id} ${g.title}`).join(" | ")}`);
       }
-      // arch-c3a 残留收敛：⚠️ 措辞与调度面 adr_flags 同源（buildClaimNudgePackage），零手写变体
-      const nudge = buildClaimNudgePackage(rootDir, node.id);
-      if (nudge.adr_flags !== undefined) {
-        ctx.out(`⚠️  ${nudge.adr_flags.join(" | ")}`);
-      }
+      if (adr_flags) ctx.out(`⚠️  ${adr_flags.join(" | ")}`);
       if (node.plan?.description) {
         ctx.out(`\n计划: ${node.plan.description}`);
       }
@@ -98,21 +71,5 @@ export const getNodeCommand = defineCommand("get-node").alias("gn")
       }
     };
 
-    ctx.emit(
-      () => ({
-        node,
-        allowed_transitions: allowed,
-        checkpoint_aggregate: cpAgg,
-        // F06（0.9.1 渐进审批）：存在未完成 human checkpoint 的派生标注
-        // （core/domain.ts 单源；仅真值出现，条件缺省同 adr_flags/review_flag）
-        ...(requiresHuman(node.checkpoints) ? { requires_human: true } : {}),
-        ready_gate: gate,
-        ...(governing.current.length > 0 || governing.superseded.length > 0
-          ? { governing_adrs: governing }
-          : {}),
-        ...(neighborsUp.length > 0 ? { neighbors_up: neighborsUp } : {}),
-        ...(neighborsDown.length > 0 ? { neighbors_down: neighborsDown } : {}),
-      }),
-      renderText,
-    );
+    ctx.emit(() => ids.length === 1 ? items[0] : { items }, () => items.forEach(renderText));
   });

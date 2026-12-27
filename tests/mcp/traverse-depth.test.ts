@@ -144,4 +144,25 @@ describe("IL-003 graph_traverse 深链截断语义", () => {
     expect(out.nodes).toContain("c32");
     expect(out.truncated).toBe(false);
   });
+
+  it("汇合点先经长路到达时，短路仍能展开剩余深度且不重复计数", async () => {
+    const batch = await client!.callTool({
+      name: "graph_batch_create",
+      arguments: {
+        nodes: ["root", "via", "join", "leaf"].map((id) => ({ id, label: id })),
+        edges: [
+          { id: "p1", source: "root", target: "via" },
+          { id: "p2", source: "via", target: "join" },
+          { id: "p3", source: "join", target: "leaf" },
+          { id: "p4", source: "root", target: "join" },
+        ],
+      },
+    });
+    expect(batch.isError).toBeFalsy();
+    const out = parseJson(await client!.callTool({
+      name: "graph_traverse", arguments: { node_id: "root", max_depth: 2, max_nodes: 4 },
+    }));
+    expect(out.nodes.sort()).toEqual(["join", "leaf", "root", "via"]);
+    expect(out.truncated).toBe(false);
+  });
 });

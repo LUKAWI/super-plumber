@@ -51,6 +51,20 @@ describe("validateGraphDir：结构契约（arch-c3b）", () => {
     }
   });
 
+  it("逐文件诊断同时报告节点和边的文件名与内部 id 错配", () => {
+    createNode(graphDir, { id: "a", type: NodeType.Task, label: "A" });
+    createNode(graphDir, { id: "b", type: NodeType.Task, label: "B" });
+    createEdge(graphDir, { id: "ab", source: "a", target: "b", type: EdgeType.DependsOn });
+    for (const [dir, id] of [["nodes", "a"], ["edges", "ab"]]) {
+      fs.renameSync(path.join(graphDir, dir, id + ".yaml"), path.join(graphDir, dir, "wrong.yaml"));
+    }
+    const result = validateGraphDir(graphDir);
+    expect(result.ok).toBe(false);
+    for (const dir of ["nodes", "edges"]) {
+      expect(result.errors.some((e) => e.includes(dir + "/wrong.yaml") && e.includes("身份不一致"))).toBe(true);
+    }
+  });
+
   it("干净空图 → ok=true 零错误；骨架警告齐备；计数 0/0；全流程走完", () => {
     const r = validateGraphDir(graphDir);
     expect(r.ok).toBe(true);

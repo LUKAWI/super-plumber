@@ -10,7 +10,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { withLockSync } from "./lock.js";
-import { GRAPH_DIR } from "./types.js";
 import { toGraphDir } from "./graph-dir.js";
 
 export interface GraphEvent {
@@ -81,24 +80,86 @@ export function appendEvent(rootDir: string, evt: EventInput): void {
 export interface EventFilter {
   node?: string;
   kind?: string;
+  actor?: string;
+  edge?: string;
+  /** 过滤之后取最近 N 条，0 或缺省表示全部。 */
+  last?: number;
 }
 
-/** 读取事件（可选过滤），按写入顺序返回；撕裂行跳过 */
-export function readEvents(rootDir: string, filter: EventFilter = {}): GraphEvent[] {
-  const file = eventsFilePath(rootDir);
-  if (!fs.existsSync(file)) return [];
-  const events: GraphEvent[] = [];
-  for (const line of fs.readFileSync(file, "utf-8").split("\n")) {
-    if (line.trim() === "") continue;
-    try {
-      events.push(JSON.parse(line) as GraphEvent);
-    } catch {
-      /* 撕裂行：跳过，不让单行损坏毒化整个日志读取 */
+// 按字节倒序取块，只在 LF 处分割。跨块的行收齐后再解码，避免拆开 UTF-8
+// 字符；长行的片段只合并一次。固定打开时的文件长度，忽略后续追加。
+function* reverseLines(fd: number): Generator<string> {
+  let end = fs.fstatSync(fd).size;
+  const fragments: Buffer[] = [];
+  while (end > 0) {
+    const size = Math.min(end, 64 * 1024);
+    const block = Buffer.allocUnsafe(size);
+    end -= size;
+    for (let offset = 0; offset < size;) {
+      const n = fs.readSync(fd, block, offset, size - offset, end + offset);
+      if (n === 0) throw new Error("读取期间事件日志被截断");
+      offset += n;
     }
+    const first = block.indexOf(10);
+    if (first === -1) {
+      fragments.push(block);
+      continue;
+    }
+    const last = block.lastIndexOf(10);
+    fragments.push(block.subarray(last + 1));
+    yield Buffer.concat(fragments.reverse()).toString();
+    fragments.length = 0;
+    if (last > first) {
+      const lines = block.toString("utf8", first + 1, last).split("\n");
+      for (let i = lines.length - 1; i >= 0; i--) yield lines[i];
+    }
+    if (first > 0) fragments.push(block.subarray(0, first));
   }
-  return events.filter(
-    (e) =>
-      (filter.node === undefined || e.node === filter.node) &&
-      (filter.kind === undefined || e.kind === filter.kind),
-  );
+  if (fragments.length) yield Buffer.concat(fragments.reverse()).toString();
+}
+
+function scanEvents(rootDir: string, filter: EventFilter, countAll: boolean) {
+  const { node, kind, actor, edge, last = 0 } = filter;
+  if (!Number.isSafeInteger(last) || last < 0) throw new RangeError("last 必须为非负安全整数");
+  const events: GraphEvent[] = [];
+  let total = 0;
+  let fd: number;
+  try {
+    fd = fs.openSync(eventsFilePath(rootDir), "r");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { events, total };
+    throw error;
+  }
+  try {
+    for (const line of reverseLines(fd)) {
+      if (!line.trim()) continue;
+      let e: GraphEvent;
+      try {
+        e = JSON.parse(line);
+      } catch {
+        continue; // 并发追加留下的撕裂行
+      }
+      if (!e || typeof e !== "object" || Array.isArray(e) ||
+          (node !== undefined && e.node !== node) ||
+          (kind !== undefined && e.kind !== kind) ||
+          (actor !== undefined && e.actor !== actor) ||
+          (edge !== undefined && e.edge !== edge)) continue;
+      total++;
+      if (!last || total <= last) events.push(e);
+      if (!countAll && total === last) break;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { events: events.reverse(), total };
+}
+
+/** 返回写入顺序的事件。指定 last 时，找到足够的匹配项即停止读盘。 */
+export function readEvents(rootDir: string, filter: EventFilter = {}): GraphEvent[] {
+  return scanEvents(rootDir, filter, false).events;
+}
+
+/** MCP 需要截断前的精确匹配总数，须扫描全文件，但只保留请求的条数。 */
+export function readEventsWithTotal(rootDir: string, filter: EventFilter = {}) {
+  return scanEvents(rootDir, filter, true);
 }

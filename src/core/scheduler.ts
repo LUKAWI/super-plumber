@@ -20,6 +20,7 @@
 import {
   type NodeSchema,
   type GraphFog,
+  type GraphSchema,
   NodeStatus,
   EdgeType,
   isKnowledgeType,
@@ -31,9 +32,8 @@ import {
   requiresHuman,
   type GoverningAdrsResult,
 } from "./domain.js";
-import { fogClassNudge, fogGraduationNudge } from "./fog.js";
-import { readEvents } from "./eventlog.js";
-import { buildGraphIndex } from "./index-service.js";
+import { readClassNudge, fogGraduationNudge } from "./fog.js";
+import { readIndex, readGraphView } from "./index-service.js";
 
 // DEC-1（g080-approve-core）：review_flag 注入面（core 侧）。
 // 图级判定一次：图无明确 approved review 凭据 → ready_eligible 条目附 review_flag
@@ -42,49 +42,37 @@ import { buildGraphIndex } from "./index-service.js";
 export const REVIEW_FLAG_UNREVIEWED =
   "设计审核凭据缺失或已失效——仅提示，可照常认领";
 
-/** 图级 review_flag 判定（一次读 graph.yaml，不进索引缓存）：
- * 仅 status=approved → 不注入；缺失 review 或 status=self/unreviewed → 注入定稿文案。
- * F21（DEC-7）：结构修订把 review 回置为 status=unreviewed（只写凭据字段）——
- * 该状态同样视为未审核，nudge 重新亮起走增量人审。
- * 图未初始化/不可读同样视为未审核（提示不阻塞调度）。 */
+// 提示只读、零门禁。一次调度的 review、fog、class 与工作区标签共用同一次读图。
+function readOptionalGraph(rootDir: string): GraphSchema | undefined {
+  try {
+    return readGraph(rootDir);
+  } catch {
+    return undefined;
+  }
+}
+
+function reviewFlag(graph?: GraphSchema): string | undefined {
+  return graph?.review?.status === "approved" ? undefined : REVIEW_FLAG_UNREVIEWED;
+}
+
 export function reviewFlagFor(rootDir: string): string | undefined {
-  try {
-    const review = readGraph(rootDir).review;
-    return review?.status === "approved" ? undefined : REVIEW_FLAG_UNREVIEWED;
-  } catch {
-    return REVIEW_FLAG_UNREVIEWED;
-  }
+  return reviewFlag(readOptionalGraph(rootDir));
 }
 
-// F04（adr_0007，0.9.0）：雾区概要读面（调度结果透出用）。
-// 与 reviewFlagFor 同款：一次读 graph.yaml、不进索引缓存，图不可读 → undefined。
 export function fogSummaryFor(rootDir: string): GraphFog | undefined {
+  return readOptionalGraph(rootDir)?.fog;
+}
+
+function optionalClassNudge(rootDir: string, graph?: GraphSchema): string | undefined {
   try {
-    return readGraph(rootDir).fog;
+    return graph && readClassNudge(rootDir, graph);
   } catch {
     return undefined;
   }
 }
 
-// v091-class-command（adr_0016）：雾/档矛盾 nudge 读面（与 fogSummaryFor 同款：
-// 一次读 graph.yaml、不进索引缓存，图不可读 → undefined）。派生函数单源在
-// core/fog.ts（fogClassNudge）；next 是热路径，先图级条件短路、命中才读事件日志。
-// 循环依赖说明：scheduler → fog → parser 与既有 index-service ↔ parser 环同构，
-// 两侧都只在函数体内调用对方导出，ESM 函数声明提升下安全。
 export function classNudgeFor(rootDir: string): string | undefined {
-  try {
-    const graph = readGraph(rootDir);
-    if (
-      graph.fog === undefined ||
-      graph.class === undefined ||
-      graph.class === "program"
-    ) {
-      return undefined;
-    }
-    return fogClassNudge(graph, readEvents(rootDir, { kind: "class_changed" }));
-  } catch {
-    return undefined;
-  }
+  return optionalClassNudge(rootDir, readOptionalGraph(rootDir));
 }
 
 // ── 认领提示包（arch-c3a：core 单源组装，渠道只渲染、不改写/增删/省略）──
@@ -119,7 +107,7 @@ export function buildClaimNudgePackage(
   rootDir: string,
   nodeId: string,
 ): ClaimNudgePackage {
-  const index = buildGraphIndex(rootDir, { useCache: true });
+  const index = readIndex(rootDir);
   const gov = governingAdrsFor(index.nodes, index.edges, nodeId);
   const pkg: ClaimNudgePackage = {};
   if (gov.current.length > 0 || gov.superseded.length > 0) {
@@ -246,15 +234,19 @@ export function computeNextActions(
     clock?: () => number;
   } = {},
 ): NextActionsResult {
+  return readSchedule(rootDir, opts).next;
+}
+
+/** 工作区聚合与调度共享索引，避免重复读盘和混用不同代际的节点。 */
+export function readSchedule(rootDir: string, opts: Parameters<typeof computeNextActions>[1] = {}) {
   const staleMs = opts.staleMs ?? BASE_STALE_MS;
   const humanStaleMs =
     opts.staleMs !== undefined
       ? staleMs
       : staleMs * (opts.humanStaleMultiplier ?? HUMAN_STALE_MULTIPLIER);
   const now = opts.clock ? opts.clock() : Date.now();
-  const index = buildGraphIndex(rootDir, { useCache: true });
+  const { graph, index } = readGraphView(rootDir);
   const { nodes, edges, gateReverseAdj } = index;
-  const statusOf = new Map(nodes.map((n) => [n.id, n.status]));
   // F09（adr_0017）：出向 fallback 边索引（纯读面）——死节点标注替代路线用。
   // 目标节点在 nodes 里找不到（幽灵端点，归 validate 报错）→ 跳过该条
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
@@ -291,7 +283,7 @@ export function computeNextActions(
   const workflowNodes = nodes.filter((n) => !isKnowledgeType(n.type));
   const adrFlags = adrFlagsFor(nodes, edges);
   // DEC-1：review_flag 图级判定一次——无 review 凭据的图，ready_eligible 条目统一注入
-  const reviewFlag = reviewFlagFor(rootDir);
+  const review = reviewFlag(graph);
 
   const summary = {
     total: workflowNodes.length,
@@ -315,15 +307,7 @@ export function computeNextActions(
 
   for (const n of workflowNodes) {
     if (n.status === NodeStatus.Ready) {
-      // F06/F07：未完成 human checkpoint 的可认领票标注 requires_human；
-      // 无人认领的此类票再打「等真人」标记（agent 勿认领，等真人接手）
-      const human = requiresHuman(n.checkpoints);
-      ready.push({
-        ...schedEntry(n),
-        ...(adrFlags.get(n.id) ? { adr_flags: adrFlags.get(n.id) } : {}),
-        ...(human ? { requires_human: true } : {}),
-        ...(human && n.assigned_to === undefined ? { waiting_human: true } : {}),
-      });
+      ready.push(schedEntry(n, adrFlags.get(n.id)));
       continue;
     }
     if (n.status === NodeStatus.Running) {
@@ -361,7 +345,7 @@ export function computeNextActions(
       // 门控前驱检查：只查该节点的门控入边（gateReverseAdj），不再全量扫边
       const unmet: { id: string; status: string }[] = [];
       for (const src of gateReverseAdj.get(n.id) ?? []) {
-        const s = statusOf.get(src);
+        const s = nodeById.get(src)?.status;
         if (s !== NodeStatus.Passed) {
           unmet.push({ id: src, status: s ?? "missing" });
         }
@@ -371,14 +355,9 @@ export function computeNextActions(
         // 门禁挡住时，替代路线信息不丢失）
         blocked.push({ id: n.id, label: n.label, unmet, ...deadAnnotation(n) });
       } else {
-        // F06/F07：requires_human / waiting_human 标注与 ready 桶同款
-        const human = requiresHuman(n.checkpoints);
         readyEligible.push({
-          ...schedEntry(n),
-          ...(adrFlags.get(n.id) ? { adr_flags: adrFlags.get(n.id) } : {}),
-          ...(reviewFlag !== undefined ? { review_flag: reviewFlag } : {}),
-          ...(human ? { requires_human: true } : {}),
-          ...(human && n.assigned_to === undefined ? { waiting_human: true } : {}),
+          ...schedEntry(n, adrFlags.get(n.id)),
+          ...(review !== undefined ? { review_flag: review } : {}),
           ...deadAnnotation(n),
         });
       }
@@ -387,13 +366,12 @@ export function computeNextActions(
 
   // FIX-F1：可认领桶按调度优先级排序（priority 升序，缺省最低；level、id 决胜），
   // agent 面对几十个 ready 节点时不再只能按 readdir 字典序盲选
-  const nodeOf = new Map(nodes.map((n) => [n.id, n]));
   const bySched = (
     a: { id: string },
     b: { id: string },
   ): number => {
-    const na = nodeOf.get(a.id)!;
-    const nb = nodeOf.get(b.id)!;
+    const na = nodeById.get(a.id)!;
+    const nb = nodeById.get(b.id)!;
     return (
       (na.priority ?? Number.MAX_SAFE_INTEGER) -
         (nb.priority ?? Number.MAX_SAFE_INTEGER) ||
@@ -405,9 +383,9 @@ export function computeNextActions(
   readyEligible.sort(bySched);
 
   // F04：雾区概要随调度结果透出（与 review_flag 同源读法，零门禁）
-  const fog = fogSummaryFor(rootDir);
+  const fog = graph?.fog && structuredClone(graph.fog);
   // v091：雾/档矛盾 nudge 随调度结果透出（core/fog.ts 单源派生，零门禁）
-  const classNudge = classNudgeFor(rootDir);
+  const classNudge = optionalClassNudge(rootDir, graph);
   // IL-025：雾可毕业 nudge——已点火研究票全部 passed 时提示毕业留痕（零门禁）。
   // 复用本函数已取的缓存索引装配状态视图，不额外读盘；无雾短路。
   const graduationNudge =
@@ -418,7 +396,7 @@ export function computeNextActions(
         )
       : undefined;
 
-  return {
+  const next: NextActionsResult = {
     ready,
     ready_eligible: readyEligible,
     blocked,
@@ -429,12 +407,17 @@ export function computeNextActions(
     ...(graduationNudge !== undefined ? { fog_graduation_nudge: graduationNudge } : {}),
     summary,
   };
+  return { next, index, label: graph?.label };
 }
 
-function schedEntry(n: NodeSchema): { id: string; label: string; priority?: number } {
+function schedEntry(n: NodeSchema, flags?: string[]): NextActionsResult["ready"][number] {
+  const human = requiresHuman(n.checkpoints);
   return {
     id: n.id,
     label: n.label,
     ...(n.priority !== undefined ? { priority: n.priority } : {}),
+    ...(flags ? { adr_flags: flags } : {}),
+    ...(human ? { requires_human: true } : {}),
+    ...(human && n.assigned_to === undefined ? { waiting_human: true } : {}),
   };
 }

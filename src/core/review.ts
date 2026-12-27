@@ -35,7 +35,7 @@ export function resetGraphReview(
       by: opts.actor ?? "unknown",
       at: new Date().toISOString(),
     };
-    writeGraphCore(rootDir, graph); // 写前校验 + 落盘 + invalidateIndex
+    writeGraphCore(rootDir, graph); // 写前校验 + 落盘 + markIndexChanged
     return true;
   });
 }
@@ -44,7 +44,7 @@ export function resetGraphReview(
 // approve 双通道（CLI approve / MCP graph_approve）共用的核心原语：
 //   1. graph.yaml 写入 review 字段（status/by/at，self=quick 自签与 approved=人工审核可区分）；
 //   2. events.jsonl 追加 design_approved 事件（payload 含 by/status；带 level 时附 level=L…）；
-//   3. writeGraphCore 内含 invalidateIndex——调度缓存失效，review_flag 判定立即可见。
+//   3. writeGraphCore 内含 markIndexChanged——调度缓存失效，review_flag 判定立即可见。
 // 红线：review 仅记录、零门禁——不触碰任何节点状态机规则，调度面只做提示。
 // 幂等语义：重复 approve 覆盖旧凭据（最新一次审核生效）。
 // F08（0.9.2 渐进审批）：带 level 的 approve = 分层凭据——除整图凭据外向
@@ -91,7 +91,7 @@ export function approveGraph(
       else layers.push(layer); // 新层：追加式，首次批准顺序保持
       graph.review.layers = layers;
     }
-    writeGraphCore(rootDir, graph); // 写前校验 + 落盘 + invalidateIndex
+    writeGraphCore(rootDir, graph); // 写前校验 + 落盘 + markIndexChanged
     appendEvent(rootDir, {
       actor: opts.actor ?? params.by, // 审核动作的行为主体就是审核人
       kind: "design_approved",

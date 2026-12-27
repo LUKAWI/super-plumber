@@ -245,7 +245,8 @@ export interface GraphFog {
 
 // DEC-2 三级工作类路由（F03/F13 随 0.9.0 雾区机制进 schema，用户 2026-09-01 预批）：
 // quick=单节点轻流程 | standard=全流程（缺省心智） | program=雾区渐进（F08 渐进审批仅对它生效）
-export type GraphClass = "quick" | "standard" | "program";
+export const GRAPH_CLASSES = ["quick", "standard", "program"] as const;
+export type GraphClass = (typeof GRAPH_CLASSES)[number];
 
 export interface GraphSchema {
   id: string;

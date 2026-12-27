@@ -50,6 +50,20 @@ describe("eventlog", () => {
     expect(readEvents(tmpDir, { node: "b", kind: "node_created" })).toHaveLength(1);
   });
 
+  it("跨块读取只保留最后 N 条匹配项，兼容长行、中文、CRLF、撕裂行和无末尾换行", () => {
+    const entries = Array.from({ length: 6 }, (_, i) => ({
+      actor: i === 4 ? "cli" : "mcp", kind: "edge_created", edge: i === 3 ? "x" : "y",
+      ts: String(i), detail: i === 2 ? "中🌠".repeat(50000) : "日志",
+    }));
+    const log = entries.map((e) => JSON.stringify(e)).join("\r\n{bad\n\n");
+    fs.writeFileSync(eventsFilePath(tmpDir), log);
+    const filter = { actor: "mcp", edge: "y", kind: "edge_created" };
+    expect(readEvents(tmpDir, { ...filter, last: 2 })).toEqual([entries[2], entries[5]]);
+    expect(readEvents(tmpDir, { ...filter, last: 0 })).toEqual([entries[0], entries[1], entries[2], entries[5]]);
+    expect(readEvents(tmpDir, { last: 100 })).toEqual(entries);
+    expect(readEvents(tmpDir, { last: 1, node: "absent" })).toEqual([]);
+  });
+
   it("无日志文件时返回空数组", () => {
     expect(readEvents(tmpDir)).toEqual([]);
   });

@@ -127,5 +127,13 @@ describe("f10 MCP 工具补全（S2-1）", () => {
       ).content![0].text,
     );
     expect(last1.events).toHaveLength(1);
+    expect(last1.total).toBe(all.total);
+    const filtered = parseBody((await client.callTool({
+      name: "graph_events", arguments: { actor: "cli", edge: "ab", last: 1 },
+    })).content![0].text);
+    const matches = all.events.filter((e: any) => e.actor === "cli" && e.edge === "ab");
+    expect(matches.length).toBeGreaterThan(0);
+    expect(filtered.total).toBe(matches.length);
+    expect(filtered.events).toEqual(matches.slice(-1));
   });
 });

@@ -4,7 +4,7 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
-import { buildGraphIndex, type GraphIndex } from "../core/graph.js";
+import { readGraphView, type GraphIndex } from "../core/index-service.js";
 import { getNode } from "../core/node.js";
 import { readGraph } from "../core/parser.js";
 import { createWatcher, type FileChangeEvent } from "./watcher.js";
@@ -15,7 +15,7 @@ import {
   workspaceOf,
 } from "../core/graph-dir.js";
 import { listSnapshots, diffSnapshot } from "../core/snapshot.js";
-import { GRAPH_DIR, GRAPH_FILE, type GraphFog } from "../core/types.js";
+import { GRAPH_DIR, GRAPH_FILE, type GraphFog, type GraphSchema } from "../core/types.js";
 
 // 静态资源根目录：dist/web/server.js → ../../web-ui/dist
 // 用 fileURLToPath 而非 import.meta.dirname，兼容 Node 20.0–20.10
@@ -162,7 +162,7 @@ export function routeGraphEvent(
  * Map 直接 JSON.stringify 会变成 {}，MCP 侧用 Object.fromEntries，Web 侧保持一致。
  * 传入 rootDir（图目录）时附带图元信息（name/label/id/version，UI 展示用；读取失败静默降级）。
  */
-export function serializeGraphIndex(index: GraphIndex, rootDir?: string, name?: string) {
+export function serializeGraphIndex(index: GraphIndex, rootDir?: string, name?: string, graph?: GraphSchema) {
   let meta: {
     name?: string;
     id?: string;
@@ -171,9 +171,9 @@ export function serializeGraphIndex(index: GraphIndex, rootDir?: string, name?: 
     fog?: GraphFog;
     class?: string;
   } = {};
-  if (rootDir) {
+  if (rootDir || graph) {
     try {
-      const g = readGraph(rootDir);
+      const g = graph ?? readGraph(rootDir!);
       // F04（adr_0007，0.9.0）：雾区/工作类概要随 /api/graph 透出——web-ui 雾区
       // 云团呈现（v090-fogui）的数据源；图无则缺省
       meta = {
@@ -195,6 +195,11 @@ export function serializeGraphIndex(index: GraphIndex, rootDir?: string, name?: 
     adjacency: Object.fromEntries(index.adjacency),
     reverseAdj: Object.fromEntries(index.reverseAdj),
   };
+}
+
+function graphPayload(dir: string, name: string) {
+  const { index, graph } = readGraphView(dir);
+  return serializeGraphIndex(index, undefined, name, graph);
 }
 
 /** 自动打开默认浏览器（平台分发；spawn 失败静默，不阻塞服务） */
@@ -317,16 +322,14 @@ export function startServer(
   function buildGraphMeta(name: string): GraphMeta {
     const dir = graphEntries.get(name)!;
     let label: string | undefined;
+    let nodes: GraphIndex["nodes"] = [];
     try {
-      label = readGraph(dir).label;
+      const view = readGraphView(dir);
+      label = view.graph?.label;
+      nodes = view.index.nodes;
     } catch {
-      /* graph.yaml 不可读：label 留空 */
-    }
-    let nodes: ReturnType<typeof buildGraphIndex>["nodes"] = [];
-    try {
-      nodes = buildGraphIndex(dir, { useCache: true }).nodes;
-    } catch {
-      /* 图半删除/不可读（refreshGraphs 与 trash 并发）：空计数，下一轮列表自愈 */
+      // 局部实体损坏时仍显示图名。
+      try { label = readGraph(dir).label; } catch { /* 图已删除 */ }
     }
     const statuses: Record<string, number> = {};
     let lastActivity: string | null = null;
@@ -410,7 +413,7 @@ export function startServer(
         // S2-9（f13）：启用索引缓存——与 watcher 推送路径同一 I/O 模型，
         // 连续 /api/graph 轮询不再全量扫盘；跨进程写由 isFresh 的 mtime 检查兜底
         respondJson(
-          serializeGraphIndex(buildGraphIndex(target.apiRoot, { useCache: true }), target.apiRoot, target.name),
+          graphPayload(target.apiRoot, target.name),
         );
       } catch (err: any) {
         // S0-5：内部错误脱敏——细节只进本机终端，不向客户端回显；
@@ -648,7 +651,7 @@ export function startServer(
             type: "graph:full",
             graph: initial,
             // S2-9（f13）：初始推送同样走索引缓存（此前只有 watcher 推送用）
-            data: serializeGraphIndex(buildGraphIndex(dir, { useCache: true }), dir, initial),
+            data: graphPayload(dir, initial),
           }),
         );
       } catch {
@@ -675,7 +678,7 @@ export function startServer(
           broadcast({
             type: "graph:update",
             graph: graphName,
-            data: serializeGraphIndex(buildGraphIndex(dir, { useCache: true }), dir, graphName),
+            data: graphPayload(dir, graphName),
           });
         } catch (err: any) {
           // 文件监听回调在定时器中执行，必须自行隔离损坏/半写入的图文件，

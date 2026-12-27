@@ -34,7 +34,7 @@ export const snapshotCommand = defineCommand("snapshot").alias("sp")
 export const snapshotsCommand = defineCommand("snapshots").alias("sps")
   .description("列出全部版本快照")
   .option("--json", "输出稳定 JSON")
-  .action((options: { json?: boolean }, _cmd, ctx: RunContext) => {
+  .action((_options: { json?: boolean }, _cmd, ctx: RunContext) => {
     const snaps = listSnapshots(ctx.rootDir);
     ctx.emit(
       () => snaps,

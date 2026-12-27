@@ -3,6 +3,7 @@
 // 索引构建（buildGraphIndex）实现在 index-service.ts（两级缓存 + 热路径优化）；
 // 调度决策（computeNextActions）与旗标装配实现在 scheduler.ts（arch-c2 分家：
 // index-service 只留索引缓存设施）——此处重导出以保持既有 import 路径兼容。
+import { sortAdjacency } from "./adjacency.js";
 import {
   type EdgeSchema,
   EdgeType,
@@ -41,10 +42,6 @@ export function topologicalSort(
   nodeIds: string[],
   edges: Pick<EdgeSchema, "source" | "target" | "type">[],
 ): string[] {
-  const topologicalEdges = edges.filter((e) =>
-    TOPOLOGICAL_EDGE_TYPES.includes(e.type),
-  );
-
   const inDegree = new Map<string, number>();
   const outEdges = new Map<string, string[]>();
 
@@ -53,7 +50,8 @@ export function topologicalSort(
     outEdges.set(id, []);
   }
 
-  for (const e of topologicalEdges) {
+  for (const e of edges) {
+    if (!TOPOLOGICAL_EDGE_TYPES.includes(e.type)) continue;
     // 悬挂边（source 或 target 不在图中）→ 忽略（与 detectCycles 一致），
     // 否则幽灵 target 被入队会导致 result 长度超过 nodeIds 误报环
     if (!outEdges.has(e.source)) continue;
@@ -62,36 +60,7 @@ export function topologicalSort(
     inDegree.set(e.target, (inDegree.get(e.target) ?? 0) + 1);
   }
 
-  const queue: string[] = [];
-  for (const [id, deg] of inDegree) {
-    if (deg === 0) queue.push(id);
-  }
-
-  const result: string[] = [];
-  // S3-8（f16）：头指针出队代替 queue.shift()——shift() 头删需整体搬移 O(n)，
-  // 整个排序退化为 O(n²)，10k 节点（尤其链式图）达秒级以上；头指针只前进
-  // 不搬移，出队 O(1)，总复杂度回到 O(V+E)。数组本身留给 GC，无需截断。
-  let head = 0;
-  while (head < queue.length) {
-    const node = queue[head]!;
-    head++;
-    result.push(node);
-    for (const neighbor of outEdges.get(node) ?? []) {
-      const newDeg = (inDegree.get(neighbor) ?? 1) - 1;
-      inDegree.set(neighbor, newDeg);
-      if (newDeg === 0) queue.push(neighbor);
-    }
-  }
-
-  if (result.length !== nodeIds.length) {
-    // S3-8（f16）：环上节点收集用 Set——此前 filter×result.includes 是 O(n²)，
-    // 10k 节点环图的报错路径本身就要跑秒级
-    const processed = new Set(result);
-    const unprocessed = nodeIds.filter((id) => !processed.has(id));
-    throw new Error(`Cycle detected among nodes: [${unprocessed.join(", ")}].`);
-  }
-
-  return result;
+  return sortAdjacency(nodeIds, outEdges, inDegree);
 }
 
 /** 检测环，返回所有环路径。迭代版 DFS（显式栈），避免深链图递归栈溢出 */
@@ -118,10 +87,13 @@ export function detectHiddenCycles(
   nodeIds: string[],
   edges: Pick<EdgeSchema, "source" | "target" | "type">[],
 ): string[][] {
+  if (!edges.some((e) => e.type === EdgeType.FanIn || e.type === EdgeType.FanOut)) return [];
+  const gated = findCycles(nodeIds, edges, HIDDEN_CYCLE_EDGE_TYPES);
+  if (!gated.length) return [];
   const visible = new Set(detectCycles(nodeIds, edges).map(cycleKey));
   const seen = new Set<string>();
   const hidden: string[][] = [];
-  for (const cycle of findCycles(nodeIds, edges, HIDDEN_CYCLE_EDGE_TYPES)) {
+  for (const cycle of gated) {
     const key = cycleKey(cycle);
     if (visible.has(key) || seen.has(key)) continue;
     seen.add(key);
@@ -135,53 +107,39 @@ function findCycles(
   edges: Pick<EdgeSchema, "source" | "target" | "type">[],
   allowedTypes: readonly EdgeType[],
 ): string[][] {
-  const activeEdges = edges.filter((e) => allowedTypes.includes(e.type));
-
   const adjacency = new Map<string, string[]>();
   for (const id of nodeIds) adjacency.set(id, []);
-  for (const e of activeEdges) {
-    adjacency.get(e.source)?.push(e.target);
+  for (const e of edges) {
+    if (allowedTypes.includes(e.type)) adjacency.get(e.source)?.push(e.target);
   }
 
   const cycles: string[][] = [];
-  const color = new Map<string, 0 | 1 | 2>(); // 0=未访问 1=在栈中 2=已完成
+  // 非负数为节点在 DFS 栈中的位置，-1 为已完成。直接从栈截取回边路径。
+  const position = new Map<string, number>();
   const stack: string[] = [];
-  const path: string[] = [];
-  const nextIdx = new Map<string, number>();
-
-  for (const id of nodeIds) {
-    if (color.get(id) === 2) continue;
-    color.set(id, 1);
+  const cursor: number[] = [];
+  function enter(id: string) {
+    position.set(id, stack.length);
     stack.push(id);
-    path.push(id);
-    nextIdx.set(id, 0);
-
-    while (stack.length > 0) {
-      const cur = stack[stack.length - 1];
-      const neighbors = adjacency.get(cur) ?? [];
-      const i = nextIdx.get(cur) ?? 0;
-
-      if (i < neighbors.length) {
-        nextIdx.set(cur, i + 1);
-        const nb = neighbors[i];
-        const c = color.get(nb) ?? 0;
-        if (c === 1) {
-          // 后向边：记录从 nb 到当前路径末尾再回到 nb 的环
-          const cycleStart = path.indexOf(nb);
-          cycles.push([...path.slice(cycleStart), nb]);
-        } else if (c === 0) {
-          color.set(nb, 1);
-          stack.push(nb);
-          path.push(nb);
-          nextIdx.set(nb, 0);
-        }
-        // c === 2：已完成节点的边，跳过
-      } else {
-        color.set(cur, 2);
+    cursor.push(0);
+  }
+  for (const id of nodeIds) {
+    if (position.has(id)) continue;
+    enter(id);
+    while (stack.length) {
+      const top = stack.length - 1;
+      const cur = stack[top];
+      const neighbors = adjacency.get(cur);
+      if (!neighbors || cursor[top] >= neighbors.length) {
+        position.set(cur, -1);
         stack.pop();
-        path.pop();
-        nextIdx.delete(cur);
+        cursor.pop();
+        continue;
       }
+      const nb = neighbors[cursor[top]++];
+      const start = position.get(nb);
+      if (start === undefined) enter(nb);
+      else if (start >= 0) cycles.push([...stack.slice(start), nb]);
     }
   }
 

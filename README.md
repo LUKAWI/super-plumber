@@ -480,6 +480,8 @@ graph export --docs
 
 index/ 是可重建的派生数据；节点和边 YAML、graph.yaml 与事件日志才是需要重点管理的内容。本仓库的 .gitignore 忽略运行时 .graph，实际项目是否提交它由团队的审计和恢复要求决定。
 
+日常查询可能使用完整基线和累计差异。需要独立的 `index/graph.json` 时，先运行 `graph rebuild`。详见[索引机制、兼容性与基准测试](docs/workspace-optimization-review.md)。
+
 ## CLI 速查
 
 所有命令都有 --help。下面按用途列出完整命令面：
@@ -496,8 +498,10 @@ index/ 是可重建的派生数据；节点和边 YAML、graph.yaml 与事件日
 ~~~bash
 graph create-node --help
 graph get-node -i implement --json
+graph get-node -i implement --also design,test --neighbors both --json
 graph status --json
 graph events --node implement --last 20
+graph events --actor cli --edge build-test --last 10 --json
 graph snapshot -m "CSV export before release"
 graph diff --json
 ~~~
@@ -554,7 +558,7 @@ npm --prefix web-ui test
 ~~~bash
 node scripts/sync-integrations.mjs
 node scripts/sync-integrations.mjs --check
-node dist/cli/index.js export --docs --check
+node scripts/release-docs-check.mjs
 ~~~
 
 ## 项目状态
@@ -562,7 +566,7 @@ node dist/cli/index.js export --docs --check
 当前发布为 **1.0.0 stable**。MCP/CLI v1 语义已冻结；源码包含 CLI、MCP、Web UI、纯文件存储、多图工作区、领域 context/ADR、快照和审计日志。
 
 ~~~text
-Tests: 895（后端）+ 122（前端）✅ | CLI: 30 命令 | MCP: 27 工具 | 状态机: 7 态 + ready 门禁 + max_attempts + passed 硬门禁 | 边类型: 9 种 | 存储: YAML + Git
+Tests: 915（后端）+ 123（前端）✅ | CLI: 30 命令 | MCP: 27 工具 | 状态机: 7 态 + ready 门禁 + max_attempts + passed 硬门禁 | 边类型: 9 种 | 存储: YAML + Git
 ~~~
 
 - GitHub：[LUKAWI/super-plumber](https://github.com/LUKAWI/super-plumber)
