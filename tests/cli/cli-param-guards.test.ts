@@ -93,6 +93,17 @@ describe("CLI 数值参数防线（S1-1/S1-2/S3-17）", () => {
     expect(r2.stderr).not.toContain("拓扑图可视化服务"); // 未进入 startServer
   });
 
+  it("events 的 actor 和 edge 在 last 前过滤，last=0 仍返回全部匹配项", () => {
+    init();
+    const entries = ["ab", "bc", "ab", "ab"].map((edge, i) => ({
+      ts: String(i), actor: i === 3 ? "cli" : "mcp", kind: "edge_created", edge,
+    }));
+    fs.writeFileSync(path.join(tmpDir, ".graph", "t", "events.jsonl"), entries.map((e) => JSON.stringify(e)).join("\n"));
+    const args = ["events", "--edge", "ab", "--actor", "mcp", "--json", "--last"];
+    expect(JSON.parse(run([...args, "1"]).stdout)).toEqual([entries[2]]);
+    expect(JSON.parse(run([...args, "0"]).stdout)).toEqual([entries[0], entries[2]]);
+  });
+
   it("PNG-06 events --last abc → 拒绝（行为统一：旧版静默兜底显示全部，属 S3-17 无防线宽容，改为一致报错）", () => {
     init();
     const r = run(["events", "--last", "abc"]);

@@ -467,7 +467,7 @@ MCP 各节点类型的合法转换可用 `graph_get_node` 的 `allowed_transitio
 | `snapshots` / `sps` | 快照列表 | `--json` |
 | `diff` / `d` | 拓扑差异对比 | `--from --to --json` |
 | `rollback` / `rol` | 回滚快照（必须确认） | `<snapshot-id> --confirm --design-only` |
-| `events` | 审计事件日志 | `-n/--node -k/--kind --last`(默认50) `--json` |
+| `events` | 审计事件日志 | `-n/--node -k/--kind --actor --edge` 精确匹配，多个条件取交集，再取 `--last` 条（默认 50，0 表示全部），可选 `--json` |
 | `adr` | ADR 组命令 | `create(-t -d -b -o -w -c)` / `accept -i` / `supersede -i --by` / `list -s` |
 | `switch` / `sw` | 切换工作区默认图（写 .graph/active） | `[name]`〔已校：新增〕 |
 | `list` / `ls` | 列举工作区全部图/详情 | `[name] --json`〔已校：新增〕 |
@@ -499,7 +499,7 @@ MCP 各节点类型的合法转换可用 `graph_get_node` 的 `allowed_transitio
 | 写·执行 | `graph_reclaim_node` | 回收死认领 running→pending | 只对 running 生效 |
 | 版本 | `graph_snapshot` / `graph_diff` / `graph_rollback` | 快照/差异/回滚 | rollback 必须 confirm:true |
 | 图管理 | `graph_validate` | 结构校验 | 〔已校：新增〕 |
-| 图管理 | `graph_events` | 审计日志查询（kind/node/last 过滤） | 〔已校：新增〕 |
+| 图管理 | `graph_events` | 审计日志查询（kind/node/actor/edge 精确匹配，多个条件取交集） | last 取最近 1–1000 条，省略时返回全部。total 为截断前匹配数，count 为返回数，按写入顺序排列 |
 | 图管理 | `graph_switch` | 切换本 MCP 进程的目标图（类 git branch） | 〔已校：新增〕不动 .graph/active，进程重启回落 |
 | 图管理 | `graph_list_graphs` | 列举工作区全部图/详情 | 〔已校：新增〕init/trash/export --docs 刻意无 MCP 通道，走 CLI |
 

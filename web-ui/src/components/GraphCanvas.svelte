@@ -127,6 +127,8 @@
     return m;
   }
   let currentNodes: SimNode[] = [];
+  // 模拟节点持有实时坐标，与含 ADR 的原始节点索引分开。
+  let simById = new Map<string, SimNode>();
   let currentEdges: SimEdge[] = [];
   /** 当前图的位置缓存（renderGraph 时指向对应图分桶；拖拽/结算写入用） */
   let currentPositions: Map<string, { x: number; y: number }> = new Map();
@@ -173,15 +175,7 @@
     return stableDataKey(node);
   }
 
-  function graphNodeKey(graph: GraphIndex): string {
-    return stableDataKey(
-      graph.nodes
-        .map((node) => ({ id: node.id, data: nodeDataKey(node) }))
-        .sort((a, b) => a.id.localeCompare(b.id)),
-    );
-  }
-
-  function simulationNodeKey(nodes: SimNode[]): string {
+  function graphNodeKey(nodes: (NodeSchema | SimNode)[]): string {
     return stableDataKey(
       nodes
         .map((node) => ({ id: node.id, data: nodeDataKey(node) }))
@@ -389,15 +383,15 @@
     );
   }
 
-  function diffClassOf(kind: "node" | "edge", id: string): string | null {
-    const d = graphState.diff;
-    if (!d) return null;
-    const prefix = kind === "node" ? `nodes/${id}.yaml` : `edges/${id}.yaml`;
-    if (d.added.includes(prefix)) return "diff-added";
-    if (d.removed.includes(prefix)) return "diff-removed";
-    if (d.modified.includes(prefix)) return "diff-modified";
-    return null;
-  }
+  const diffClasses = $derived.by(() => {
+    const diff = graphState.diff;
+    if (!diff) return null;
+    const classes = new Map<string, string>();
+    for (const file of diff.modified) classes.set(file, "diff-modified");
+    for (const file of diff.removed) classes.set(file, "diff-removed");
+    for (const file of diff.added) classes.set(file, "diff-added");
+    return classes;
+  });
 
   // 边视觉基线（2026-08-28 拍板：E1 渐隐星座线 + E3 running 能量流）
   // 两端渐隐由每边的 userSpaceOnUse 线性渐变承担（线本体 stroke-opacity 恒 1）；
@@ -406,7 +400,7 @@
   // 补偿（屏幕宽 base×√k）；感官强度用户拍板 0.7 → 0.35（2026-08-28 再减半）。
   function edgeEnergy(e: SimEdge): boolean {
     const sid = edgeEndId(e.source);
-    return currentNodes.find((n) => n.id === sid)?.status === "running";
+    return simById.get(sid)?.status === "running";
   }
   function edgeGradId(e: SimEdge): string {
     return `eg-${e.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
@@ -452,11 +446,10 @@
         g.append("stop").attr("offset", "100%").attr("stop-color", "#ffffff").attr("stop-opacity", 0);
       }
       // 初始坐标（tick 逐帧接管）：端点未就绪时 0,0 退化一帧可接受
-      const sx = (currentNodes.find((n) => n.id === edgeEndId(d.source))?.x ?? 0);
-      const sy = (currentNodes.find((n) => n.id === edgeEndId(d.source))?.y ?? 0);
-      const tx = (currentNodes.find((n) => n.id === edgeEndId(d.target))?.x ?? 0);
-      const ty = (currentNodes.find((n) => n.id === edgeEndId(d.target))?.y ?? 0);
-      g.attr("x1", sx).attr("y1", sy).attr("x2", tx).attr("y2", ty);
+      const source = simById.get(edgeEndId(d.source));
+      const target = simById.get(edgeEndId(d.target));
+      g.attr("x1", source?.x ?? 0).attr("y1", source?.y ?? 0)
+        .attr("x2", target?.x ?? 0).attr("y2", target?.y ?? 0);
     });
     sel.select<SVGLineElement>(".edge-line")
       .attr("stroke", (d: SimEdge) => largeGraphActive ? "transparent" : `url(#${edgeGradId(d)})`)
@@ -475,6 +468,14 @@
     return EDGE_TYPE_LABELS[e.type] ?? e.type;
   }
 
+  function applyDiff(this: SVGGElement, d: SimNode | SimEdge) {
+    const dir = this.classList.contains("node") ? "nodes" : "edges";
+    const value = diffClasses?.get(`${dir}/${d.id}.yaml`);
+    this.classList.toggle("diff-added", value === "diff-added");
+    this.classList.toggle("diff-removed", value === "diff-removed");
+    this.classList.toggle("diff-modified", value === "diff-modified");
+  }
+
   function applyFiltersAndDiff() {
     if (!svgEl || !zoomGroup) return;
     // 前沿（frontier）档：开 = 只强调 ready + ready_eligible，其余淡化。
@@ -486,23 +487,12 @@
     nodeSel
       .classed("map-hidden", (d: SimNode) => !nodeRendered(d))
       .classed("dimmed", (d: SimNode) => !nodeMatchesFilters(d, frontier));
-    const diffMap = new Map<string, string | null>();
-    for (const n of currentNodes) diffMap.set(n.id, diffClassOf("node", n.id));
-    nodeSel
-      .classed("diff-added", (d: SimNode) => diffMap.get(d.id) === "diff-added")
-      .classed("diff-removed", (d: SimNode) => diffMap.get(d.id) === "diff-removed")
-      .classed("diff-modified", (d: SimNode) => diffMap.get(d.id) === "diff-modified");
-
+    nodeSel.each(applyDiff);
     const edgeSel = zoomGroup.selectAll<SVGGElement, SimEdge>(".edges .edge-group");
     edgeSel
       .classed("map-hidden", (d: SimEdge) => !edgeRendered(d))
       .classed("contract-edge", (d: SimEdge) => edgeIsContract(d));
-    const edgeDiff = new Map<string, string | null>();
-    for (const e of currentEdges) edgeDiff.set(e.id, diffClassOf("edge", e.id));
-    edgeSel
-      .classed("diff-added", (d: SimEdge) => edgeDiff.get(d.id) === "diff-added")
-      .classed("diff-removed", (d: SimEdge) => edgeDiff.get(d.id) === "diff-removed")
-      .classed("diff-modified", (d: SimEdge) => edgeDiff.get(d.id) === "diff-modified");
+    edgeSel.each(applyDiff);
     // 边基线（E1 渐隐由渐变承担；契约边虚线 + 加粗中段；E3 能量档加粗；宽度随缩放补偿）
     edgeSel.select<SVGLineElement>(".edge-line")
       .attr("stroke-opacity", 1)
@@ -531,7 +521,7 @@
         label: byIdCache.get(contextId)?.label ?? contextId,
         color: currentContextColors.get(contextId) ?? "#8a8f98",
         members: members as SimNode[],
-        ...(currentNodes.find((n) => n.id === contextId) ? { ctxNode: currentNodes.find((n) => n.id === contextId) } : {}),
+        ctxNode: simById.get(contextId),
       }));
 
     renderHullLayer();
@@ -596,7 +586,7 @@
     enter.append("text").attr("class", "hull-label");
     const all = enter.merge(sel);
     const selectContext = (_event: MouseEvent, h: HullRender) => {
-      const full = currentGraph?.nodes.find((n) => n.id === h.contextId);
+      const full = byIdCache.get(h.contextId);
       if (full) graphState.selectNode(full);
     };
     all.select(".hull-cloud")
@@ -678,7 +668,7 @@
       if (active?.classList.contains("hull-core-hit")) {
         e.preventDefault();
         const h = d3.select(active.parentNode as SVGGElement).datum() as HullRender;
-        const full = currentGraph?.nodes.find((n) => n.id === h.contextId);
+        const full = byIdCache.get(h.contextId);
         if (full) graphState.selectNode(full);
       }
       return;
@@ -1166,7 +1156,7 @@
 
     const selected = graphState.selectedNode;
     if (selected) {
-      const node = currentNodes.find((candidate) => candidate.id === selected.id);
+      const node = simById.get(selected.id);
       if (node && nodeRendered(node) && node.x !== undefined && node.y !== undefined) {
         const k = Math.max(transform.k, 0.15);
         ctx.beginPath();
@@ -1621,6 +1611,7 @@
       .map((e) => ({ ...e })) as SimEdge[];
 
     currentNodes = nodes;
+    simById = new Map(nodes.map((n) => [n.id, n]));
     currentEdges = edges;
 
     // hull / 徽章数据（叠加视图才有）
@@ -1650,6 +1641,7 @@
     renderEdgeLayer(zoomGroup, edges, largeGraph);
     renderNodeLayer(zoomGroup, nodes, largeGraph);
     if (largeGraph) installLargeGraphHitLayer(svg, w, h);
+    refreshFlowDots();
     applyFiltersAndDiff();
     // 保持视角的同图重渲染：边宽补偿与当前 k 对齐（新建 DOM 已按 edgeZoomW 生成，
     // 这里兜底 lastAppliedZoomW 状态与实际 transform 一致）
@@ -1730,7 +1722,6 @@
       for (const n of nodes) {
         if (n.x !== undefined && n.y !== undefined) positions.set(n.id, { x: n.x, y: n.y });
       }
-      startFlowDots(nodes, edges, runningNodeIds(nodes));
       // 终态补一次取景：alpha 0.3 早停后节点还会惯性漂移，首屏可能偏出画布
       //（星空评审实锤）；用户已手动动过视角则不打扰
       if (!userMovedView && !pinned) autoFit();
@@ -1746,7 +1737,6 @@
       for (const n of nodes) {
         if (n.x !== undefined && n.y !== undefined) positions.set(n.id, { x: n.x, y: n.y });
       }
-      startFlowDots(nodes, edges, runningNodeIds(nodes));
       fitDone = true;
       autoFit();
     }
@@ -1773,7 +1763,7 @@
     const sameNodes =
       currentNodes.length === renderableNodes.length &&
       currentNodes.every((n) => newNodeIds.has(n.id)) &&
-      simulationNodeKey(currentNodes) === graphNodeKey({ ...graph, nodes: renderableNodes });
+      graphNodeKey(currentNodes) === graphNodeKey(renderableNodes);
     if (!sameNodes) {
       renderGraph(graph);
       return;
@@ -1792,34 +1782,20 @@
     simulation.force("link", d3.forceLink<SimNode, SimEdge>(edges).id((d) => d.id).distance(160));
     simulation.alpha(0.3).restart();
     applyFiltersAndDiff();
-    stopFlowDots();
-    startFlowDots(currentNodes, edges, runningNodeIds(currentNodes));
-  }
-
-  /** 找出所有 running 节点的下游边（光点流动的通道） */
-  function runningNodeIds(nodes: SimNode[]): Set<string> {
-    return new Set(nodes.filter((n) => n.status === "running").map((n) => n.id));
+    refreshFlowDots();
   }
 
   // ── 血管隐喻：running 节点的下游边上有光点沿边流动 ──
   let flowRaf: number | null = null;
   let flowDotsLayer: d3.Selection<SVGGElement, unknown, null, undefined> | null = null;
 
-  function startFlowDots(
-    nodes: SimNode[],
-    edges: SimEdge[],
-    running: Set<string>,
-  ) {
-    if (largeGraphActive) return;
-    if (!zoomGroup) return;
-    if (prefersReducedMotion || running.size === 0) return;
+  // 边的端点在 link force 初始化后已可用，光点随实时坐标移动，无需等模拟结束。
+  function refreshFlowDots() {
+    stopFlowDots();
+    if (largeGraphActive || !zoomGroup || prefersReducedMotion) return;
+    const flowEdges = currentEdges.filter((e) => edgeEnergy(e) && edgeRendered(e));
+    if (!flowEdges.length) return;
 
-    const flowEdges = edges.filter((e) =>
-      running.has(edgeEndId(e.source)) && edgeRendered(e),
-    );
-    if (flowEdges.length === 0) return;
-
-    zoomGroup.selectAll(".flow-layer").remove();
     const layer = zoomGroup.append("g").attr("class", "flow-layer");
     flowDotsLayer = layer;
 
@@ -1983,7 +1959,7 @@
     if (!g || !svgEl) return;
     const maps = graphState.activeMaps;
     const mapsChanged = maps !== lastMapsRef;
-    const nodeKey = graphNodeKey(g);
+    const nodeKey = graphNodeKey(g.nodes);
     const edgeKey = graphEdgeKey(g);
     const identityKey = graphIdentityKey(g);
     const metaKey = graphMetaKey(g);
@@ -2012,14 +1988,15 @@
   $effect(() => {
     const patched = graphState.lastPatched;
     if (!patched || !svgEl) return;
-    // 知识顶点（context/adr）不在模拟里：刷新叠加装饰即可
+    byIdCache.set(patched.id, patched);
+    // ADR 不在模拟里，刷新叠加装饰即可
     if (patched.type === "adr") {
       refreshOverlayDecorations();
       applyFiltersAndDiff();
       return;
     }
     // 同步 store 中的节点对象到模拟数据
-    const simNode = currentNodes.find((n) => n.id === patched.id);
+    const simNode = simById.get(patched.id);
     if (simNode) {
       const { x, y, fx, fy } = simNode;
       Object.assign(simNode, patched, { x, y, fx, fy });
@@ -2037,14 +2014,12 @@
         target.select(".assign-label")
           .text(d.status === "running" && d.assigned_to ? d.assigned_to : "")
           .attr("opacity", d.status === "running" && d.assigned_to ? 0.9 : 0);
-        // 状态变化会影响出边能量档（E3）——全量边刷一遍渐变（边数少，代价可忽略）
-        applyEdgeVisual(zoomGroup.selectAll<SVGGElement, SimEdge>(".edges .edge-group"));
+        // 只有该节点的出边可能切换 running 渐变。
+        applyEdgeVisual(zoomGroup.selectAll<SVGGElement, SimEdge>(".edges .edge-group")
+          .filter((e) => edgeEndId(e.source) === patched.id));
       }
       refreshOverlayDecorations();
-      if (patched.status === "running") {
-        stopFlowDots();
-        startFlowDots(currentNodes, currentEdges, runningNodeIds(currentNodes));
-      }
+      refreshFlowDots();
     }
     applyFiltersAndDiff();
   });
@@ -2150,7 +2125,7 @@
   $effect(() => {
     const req = graphState.locateRequest;
     if (!req || !svgEl || !zoomBehavior) return;
-    const node = currentNodes.find((n) => n.id === req.nodeId);
+    const node = simById.get(req.nodeId);
     if (!node || node.x === undefined || node.y === undefined) return;
     const { w, h } = getContainerSize();
     const k = (svgEl as SVGSVGElement & { __zoom?: d3.ZoomTransform }).__zoom?.k ?? 1;
@@ -2163,12 +2138,12 @@
     if (!graphState.activeMaps.domain) return [] as { id: string; color: string; label: string }[];
     const g = graphState.graph;
     if (!g) return [];
-    const ids = g.nodes.filter((n) => n.type === "context").map((n) => n.id);
-    const colors = contextColors(ids);
-    return ids.map((id) => ({
+    const contexts = g.nodes.filter((n) => n.type === "context");
+    const colors = contextColors(contexts.map((n) => n.id));
+    return contexts.map(({ id, label }) => ({
       id,
       color: colors.get(id) ?? "#8a8f98",
-      label: g.nodes.find((n) => n.id === id)?.label ?? id,
+      label: label ?? id,
     }));
   });
 

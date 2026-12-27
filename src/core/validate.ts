@@ -9,8 +9,7 @@ import { isWorkspaceNotInitialized } from "./errors.js";
 import { topologicalSort, detectCycles, detectHiddenCycles } from "./graph.js";
 import { validateDomainRules } from "./domain.js";
 import { lintNodeWording } from "./style-lint.js";
-import { fogWarnings, fogClassNudge, fogGraduationNudge } from "./fog.js";
-import { readEvents } from "./eventlog.js";
+import { fogWarnings, readClassNudge, fogGraduationNudge } from "./fog.js";
 import { aggregateCheckpointStatus } from "./state-machine.js";
 import { buildGraphIndex, type GraphIndex } from "./index-service.js";
 import {
@@ -144,7 +143,7 @@ export function validateGraphDir(rootDir: string): GraphValidateResult {
   }
   // v091-class-command（adr_0016）：雾/档矛盾 nudge——同址单源派生（core/fog.ts），
   // 条件不命中（无雾/program 档/用户直发凭据）即静默；零门禁，恒为 warning
-  const classNudge = fogClassNudge(graph, readEvents(rootDir, { kind: "class_changed" }));
+  const classNudge = readClassNudge(rootDir, graph);
   if (classNudge !== undefined) {
     warnings.push(classNudge);
   }
@@ -238,32 +237,23 @@ export function validateGraphDir(rootDir: string): GraphValidateResult {
 
   // 5. 拓扑排序 + 循环检测
   let topo_ok = true;
-  let cycles_found = false;
+  const ids = nodes.map((n) => n.id);
+  let cycles: string[][] = [];
   try {
-    topologicalSort(
-      nodes.map((n) => n.id),
-      edges,
-    );
+    topologicalSort(ids, edges);
   } catch (e: any) {
     errors.push(`拓扑排序失败: ${e.message}`);
     topo_ok = false;
+    cycles = detectCycles(ids, edges);
   }
-
-  const cycles = detectCycles(
-    nodes.map((n) => n.id),
-    edges,
-  );
-  cycles_found = cycles.length > 0;
+  const cycles_found = cycles.length > 0;
   for (const cycle of cycles) {
     errors.push(`检测到循环依赖: ${cycle.join(" → ")}`);
   }
 
   // FIX-B1：隐藏环路（fan 门控边闭合的互等环——ready 门禁今天就会死锁，
   // 但拓扑排序不可见。fallback/iterates 闭合属设计内回退/迭代，仅 per-edge 警告）
-  const hidden = detectHiddenCycles(
-    nodes.map((n) => n.id),
-    edges,
-  );
+  const hidden = detectHiddenCycles(ids, edges);
   for (const cycle of hidden) {
     warnings.push(
       `隐藏环路（fan_out/fan_in 门控边闭合: ${cycle.join(" → ")}）：门禁互等，节点可能永远无法 ready`,

@@ -111,6 +111,31 @@ describe("GraphCanvas 中键平移（公开 pointer/DOM seam）", () => {
 		return document.querySelector<SVGGElement>("g.zoom-group")?.getAttribute("transform") ?? "";
 	}
 
+	it("同一 id 的节点和边分别显示差异，运行结束后清除流动光点", async () => {
+		await mountedCanvas();
+		const graph = canvasGraph();
+		const source = graph.nodes[0];
+		source.status = "running";
+		graph.nodes.push({ ...source, id: "target", status: "pending" });
+		graph.edges.push({ id: source.id, source: source.id, target: "target", type: "depends_on" });
+		graphState.applyFull("canvas-gesture", graph);
+		graphState.setDiff({
+			from: "before", to: "after", added: ["nodes/canvas-node.yaml"],
+			modified: ["edges/canvas-node.yaml"], removed: [], status_changes: [],
+		});
+		await vi.waitFor(() => {
+			expect(document.querySelectorAll("g.node.diff-added")).toHaveLength(1);
+			expect(document.querySelectorAll("g.edge-group.diff-modified")).toHaveLength(1);
+			expect(document.querySelectorAll(".flow-layer circle")).toHaveLength(1);
+		});
+		graphState.setDiff(null);
+		graphState.applyNodeUpdate("canvas-gesture", source.id, { ...source, status: "passed" });
+		await vi.waitFor(() => {
+			expect(document.querySelector(".diff-added, .diff-modified, .flow-layer circle")).toBeNull();
+			expect(document.querySelectorAll("g.edge-group")).toHaveLength(1);
+		});
+	});
+
 	it("中键 pointer 移动连续平移并在 pointerup 释放 capture", async () => {
 		const svg = await mountedCanvas();
 		const setPointerCapture = vi.fn();

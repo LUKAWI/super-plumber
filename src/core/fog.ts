@@ -34,13 +34,23 @@ export function fogWarnings(
 // 该条件仅选出待核对的图；fog 存在不证明关键未知阻止可信交付计划，语义判定由 skill 完成。
 // 用户直发凭据（/plumber-class 或对话批准，--by user）后此提示自然静默。
 // 红线同 fogWarnings：只提示不阻止，零新拒绝规则，不参与退出码。
+function needsClassCheck(graph: Pick<GraphSchema, "fog" | "class">): boolean {
+  return graph.fog !== undefined && graph.class !== undefined && graph.class !== "program";
+}
+
+/** 只在可能触发提示时查最近一次档位变更，普通图无需读取审计日志。 */
+export function readClassNudge(rootDir: string, graph: GraphSchema): string | undefined {
+  if (!needsClassCheck(graph)) return undefined;
+  return fogClassNudge(graph, readEvents(rootDir, { kind: "class_changed", last: 1 }));
+}
+
 export function fogClassNudge(
   graph: Pick<GraphSchema, "fog" | "class">,
   classChangedEvents: Pick<GraphEvent, "by">[],
 ): string | undefined {
-  const fog = graph.fog;
+  if (!needsClassCheck(graph)) return undefined;
+  const fog = graph.fog!;
   const cls = graph.class;
-  if (fog === undefined || cls === undefined || cls === "program") return undefined;
   const last = classChangedEvents[classChangedEvents.length - 1];
   if (last !== undefined && last.by === "user") return undefined;
   return [

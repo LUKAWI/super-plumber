@@ -617,34 +617,42 @@ function loadYamlFile<T>(
 // 不再按 ".deleted" 任意子串——合法 id（如 n1.deleted-check）不再被静默隐藏
 const DELETED_FILE_RE = /\.deleted(\.\d+)?\.yaml$/;
 
-export function listNodeFileNames(rootDir: string): string[] {
-  const dir = path.join(toGraphDir(rootDir), NODES_DIR);
+function listEntityFiles(rootDir: string, directory: string): string[] {
+  const dir = path.join(toGraphDir(rootDir), directory);
   if (!fs.existsSync(dir)) return [];
   if (!fs.statSync(dir).isDirectory()) {
-    throw new Error(`nodes 目录损坏（存在同名文件）: ${dir}`);
+    throw new Error(`${directory} 目录损坏（存在同名文件）: ${dir}`);
   }
-  return fs
-    .readdirSync(dir)
-    .filter((f) => f.endsWith(".yaml") && !DELETED_FILE_RE.test(f));
+  return fs.readdirSync(dir).filter((f) => f.endsWith(".yaml") && !DELETED_FILE_RE.test(f));
+}
+
+export function listNodeFileNames(rootDir: string): string[] {
+  return listEntityFiles(rootDir, NODES_DIR);
 }
 
 export function listEdgeFileNames(rootDir: string): string[] {
-  const dir = path.join(toGraphDir(rootDir), EDGES_DIR);
-  if (!fs.existsSync(dir)) return [];
-  if (!fs.statSync(dir).isDirectory()) {
-    throw new Error(`edges 目录损坏（存在同名文件）: ${dir}`);
+  return listEntityFiles(rootDir, EDGES_DIR);
+}
+
+// 包括 validate 的逐文件诊断在内，读写两侧共用同一份文件身份约束。
+function loadEntity<T extends { id: string }>(
+  file: string,
+  validate: (data: unknown) => SchemaIssue[],
+): LoadResult<T> {
+  const result = loadYamlFile<T>(file, validate);
+  const id = path.basename(file, ".yaml");
+  if (result.ok && result.data.id !== id) {
+    return { ok: false, issues: [issue("id", `文件身份不一致: 内部 id="${result.data.id}"，文件名 id="${id}"`)] };
   }
-  return fs
-    .readdirSync(dir)
-    .filter((f) => f.endsWith(".yaml") && !DELETED_FILE_RE.test(f));
+  return result;
 }
 
 export function loadNodeFile(rootDir: string, fileName: string): LoadResult<NodeSchema> {
-  return loadYamlFile<NodeSchema>(path.join(toGraphDir(rootDir), NODES_DIR, fileName), validateNode);
+  return loadEntity<NodeSchema>(path.join(toGraphDir(rootDir), NODES_DIR, fileName), validateNode);
 }
 
 export function loadEdgeFile(rootDir: string, fileName: string): LoadResult<EdgeSchema> {
-  return loadYamlFile<EdgeSchema>(path.join(toGraphDir(rootDir), EDGES_DIR, fileName), validateEdge);
+  return loadEntity<EdgeSchema>(path.join(toGraphDir(rootDir), EDGES_DIR, fileName), validateEdge);
 }
 
 export function loadGraphFile(rootDir: string): LoadResult<GraphSchema> {

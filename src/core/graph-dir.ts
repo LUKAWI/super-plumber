@@ -10,6 +10,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { writeTextAtomic } from "./atomic-write.js";
 import * as yaml from "js-yaml";
 import { GRAPH_DIR, GRAPH_FILE, NODES_DIR, EDGES_DIR, INDEX_DIR, type GraphSchema, type GraphClass } from "./types.js";
 // 循环依赖说明：lock → graph-dir（WORKSPACE_MIGRATE_LOCK 常量）与
@@ -20,7 +21,6 @@ export const GRAPH_NAME_RE = /^[a-z][a-z0-9-]{0,38}$/;
 const WS_EVENTS_FILE = "workspace-events.jsonl";
 const ACTIVE_FILE = "active";
 const TRASH_DIR = ".trash";
-let atomicWriteCounter = 0;
 /** 旧布局一次性迁移的图内项（6 项）。
  * .locks **故意不在迁移清单**（A4 并发缺陷）：它是工作区级互斥锁的家
  * （__ws_migrate__ 固定落 .graph/.locks/）——迁移时若连它一起搬走，
@@ -30,26 +30,6 @@ const LEGACY_ITEMS = [GRAPH_FILE, NODES_DIR, EDGES_DIR, "snapshots", INDEX_DIR, 
 
 function dotGraph(wsRoot: string): string {
   return path.join(wsRoot, GRAPH_DIR);
-}
-
-/** 同目录临时文件 + rename，保证 active/骨架发布不会暴露半截内容。 */
-function writeTextAtomic(file: string, content: string): void {
-  const dir = path.dirname(file);
-  fs.mkdirSync(dir, { recursive: true });
-  const temp = path.join(
-    dir,
-    `.${path.basename(file)}.${process.pid}.${++atomicWriteCounter}.tmp`,
-  );
-  try {
-    fs.writeFileSync(temp, content, "utf-8");
-    fs.renameSync(temp, file);
-  } finally {
-    try {
-      fs.unlinkSync(temp);
-    } catch {
-      /* rename 成功后临时路径已不存在 */
-    }
-  }
 }
 
 export function assertValidGraphName(name: string): void {
@@ -189,47 +169,31 @@ export function resolveGraphDir(
   wsRoot: string,
   opts: { name?: string; env?: string; processActive?: string } = {},
 ): ResolvedGraphDir {
-  const names = listGraphNames(wsRoot);
-  const tryCandidate = (
-    name: string | undefined,
-    source: ResolvedGraphDir["source"],
-  ): ResolvedGraphDir | null => {
-    if (name === undefined || name === "") return null;
+  // 指定图命中时不枚举兄弟图。仅在候选不存在或需判断唯一图时才读完整列表。
+  const root = dotGraph(wsRoot);
+  const source = opts.name ? "explicit" : opts.env ? "env" : opts.processActive ? "process" : "active";
+  const name = opts.name || opts.env || opts.processActive || readWorkspaceDefault(wsRoot);
+  if (name) {
     assertValidGraphName(name);
-    // 旧布局：default 即 .graph/ 根（graph.yaml 原地）
-    if (name === "default" && fs.existsSync(path.join(dotGraph(wsRoot), GRAPH_FILE))) {
-      return { dir: dotGraph(wsRoot), name: "default", source };
+    if (name === "default" && fs.existsSync(path.join(root, GRAPH_FILE))) {
+      return { dir: root, name, source };
     }
-    const dir = path.join(dotGraph(wsRoot), name);
+    const dir = path.join(root, name);
     if (fs.existsSync(path.join(dir, GRAPH_FILE))) return { dir, name, source };
-    return null;
-  };
 
-  const chain: [string | undefined, ResolvedGraphDir["source"]][] = [
-    [opts.name, "explicit"],
-    [opts.env, "env"],
-    [opts.processActive, "process"],
-    [readWorkspaceDefault(wsRoot) ?? undefined, "active"],
-  ];
-  for (const [name, source] of chain) {
-    // 链上候选非法（如图名拼错）→ 立即报错带提示，不静默滑到下一级
-    if (name !== undefined && name !== "") assertValidGraphName(name);
-    const hit = tryCandidate(name, source);
-    if (hit) return hit;
-    if (name !== undefined && name !== "") {
-      const hint = didYouMean(name, names);
-      const available = names.length > 0 ? names.join(", ") : "<无>";
-      throw new Error(
-        `图 "${name}" 不存在。可用: ${available}` +
-          (hint.length > 0 ? `（你是想切 ${hint.join(" / ")} 吗？）` : ""),
-      );
-    }
+    const names = listGraphNames(wsRoot);
+    const hint = didYouMean(name, names);
+    const available = names.length > 0 ? names.join(", ") : "<无>";
+    throw new Error(
+      `图 "${name}" 不存在。可用: ${available}` +
+        (hint.length > 0 ? `（你是想切 ${hint.join(" / ")} 吗？）` : ""),
+    );
   }
   // 兜底 default（旧布局原地 / .graph/default/ / 唯一图 / 未初始化）
-  const legacy = fs.existsSync(path.join(dotGraph(wsRoot), GRAPH_FILE));
-  if (legacy) return { dir: dotGraph(wsRoot), name: "default", source: "default" };
-  const dd = path.join(dotGraph(wsRoot), "default");
+  if (fs.existsSync(path.join(root, GRAPH_FILE))) return { dir: root, name: "default", source: "default" };
+  const dd = path.join(root, "default");
   if (fs.existsSync(path.join(dd, GRAPH_FILE))) return { dir: dd, name: "default", source: "default" };
+  const names = listGraphNames(wsRoot);
   if (names.length === 1) return resolveSingleGraph(wsRoot, names[0]);
   if (names.length > 1) {
     throw new Error(`多图工作区未指定图（active 文件缺失或无效）。可用: ${names.join(", ")}`);

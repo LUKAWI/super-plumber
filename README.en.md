@@ -497,6 +497,7 @@ graph create-node --help
 graph get-node -i implement --json
 graph status --json
 graph events --node implement --last 20
+graph events --actor cli --edge build-test --last 10 --json
 graph snapshot -m "CSV export before release"
 graph diff --json
 ~~~
@@ -561,7 +562,7 @@ node dist/cli/index.js export --docs --check
 The current release is **1.0.0 stable**. The MCP/CLI v1 semantics are frozen; the source includes the CLI, MCP server, Web UI, YAML storage, multiple graphs per workspace, domain contexts and ADRs, snapshots, and audit events.
 
 ~~~text
-Tests: 895 (backend) + 122 (frontend) ✅ | CLI: 30 commands | MCP: 27 tools | State machine: 7 states + ready gate + max_attempts + passed hard gate | Edge types: 9 | Storage: YAML + Git
+Tests: 899 (backend) + 123 (frontend) ✅ | CLI: 30 commands | MCP: 27 tools | State machine: 7 states + ready gate + max_attempts + passed hard gate | Edge types: 9 | Storage: YAML + Git
 ~~~
 
 - GitHub: [LUKAWI/super-plumber](https://github.com/LUKAWI/super-plumber)

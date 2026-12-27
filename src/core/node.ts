@@ -181,28 +181,27 @@ export function checkReadyGate(rootDir: string, nodeId: string): GateResult {
   if (sources.length === 0) return { ok: true, unmet: [] };
 
   // 前驱状态直读文件：不信任缓存内容（跨进程写入下保持门禁精确性）
-  const statuses = new Map<string, string>();
-  for (const src of sources) {
-    try {
-      statuses.set(src, getNode(graphDir, src).status);
-    } catch {
-      statuses.set(src, "missing");
-    }
-  }
-
   const unmet: GateUnmet[] = [];
   for (const src of sources) {
-    const status = statuses.get(src)!;
-    if (status === NodeStatus.Passed) continue;
-    // 仅未满足前驱需要 edgeType（错误路径才扫边，热路径保持 O(k)）
-    const edgeType =
-      index.edges.find(
-        (e) =>
-          e.source === src &&
-          e.target === nodeId &&
-          GATE_EDGE_TYPES.includes(e.type),
-      )?.type ?? "gate";
-    unmet.push({ id: src, status, edgeType });
+    let status: string;
+    try {
+      status = getNode(graphDir, src).status;
+    } catch {
+      status = "missing";
+    }
+    if (status !== NodeStatus.Passed) unmet.push({ id: src, status, edgeType: "gate" });
+  }
+  if (unmet.length) {
+    // 仅错误路径扫一次边；平行门控边沿用文件顺序中的首条。
+    const pending = new Map(unmet.map((entry) => [entry.id, entry]));
+    for (const e of index.edges) {
+      if (e.target !== nodeId || !GATE_EDGE_TYPES.includes(e.type)) continue;
+      const entry = pending.get(e.source);
+      if (!entry) continue;
+      entry.edgeType = e.type;
+      pending.delete(e.source);
+      if (!pending.size) break;
+    }
   }
   return { ok: unmet.length === 0, unmet };
 }

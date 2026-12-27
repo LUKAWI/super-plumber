@@ -88,11 +88,9 @@ function buildFromSources(rootDir: string): Omit<GraphIndex, "generation"> {
   );
   const adjacency = new Map<string, string[]>();
   const reverseAdj = new Map<string, string[]>();
-  const gateReverseAdj = new Map<string, string[]>();
   for (const node of nodes) {
     adjacency.set(node.id, []);
     reverseAdj.set(node.id, []);
-    gateReverseAdj.set(node.id, []);
   }
   for (const edge of edges) {
     if (TOPOLOGICAL_EDGE_TYPES.includes(edge.type)) {
@@ -101,14 +99,8 @@ function buildFromSources(rootDir: string): Omit<GraphIndex, "generation"> {
         reverseAdj.get(edge.target)!.push(edge.source);
       }
     }
-    if (GATE_EDGE_TYPES.includes(edge.type)) {
-      const list = gateReverseAdj.get(edge.target);
-      // D2 修复（v0.5.1）：去重——fan_out 与 depends_on 平行同向标注同一前驱时，
-      // 门禁 unmet 列表不再重复点名（调度语义本就按集合处理，此处消除显示噪音）
-      if (list && !list.includes(edge.source)) list.push(edge.source);
-    }
   }
-  return { nodes, edges, adjacency, reverseAdj, gateReverseAdj };
+  return { nodes, edges, adjacency, reverseAdj, gateReverseAdj: derivedGateReverseAdj(nodes, edges) };
 }
 
 interface MemCacheEntry {
@@ -269,8 +261,14 @@ function decodeSourceStamps(value: unknown): IndexSourceStamp[] | null {
 
 /** 内存缓存的新鲜度校验：必须命中同一源文件代际，不能只看墙钟。 */
 function matchesCurrentSnapshot(rootDir: string, snapshot: SourceSnapshot): boolean {
-  const current = captureSourceSnapshot(rootDir);
-  return current !== null && sameSourceSnapshot(current, snapshot);
+  // 命中只需要逐项相等，无需再次序列化全图并计算代际令牌。
+  try {
+    const entries = sourceEntries(rootDir);
+    return entries.length === snapshot.sources.length &&
+      entries.every((entry, i) => sameSourceStamp(sourceStamp(entry), snapshot.sources[i]));
+  } catch {
+    return false;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -329,15 +327,17 @@ function fnv1a(value: string): string {
 }
 
 function derivedGateReverseAdj(nodes: NodeSchema[], edges: EdgeSchema[]): Map<string, string[]> {
-  const gateReverseAdj = new Map<string, string[]>();
-  for (const node of nodes) gateReverseAdj.set(node.id, []);
+  // 平行门控边只计一次，保留文件顺序。高入度节点避免逐条 includes 扫描。
+  const incoming = new Map<string, Set<string>>();
   for (const edge of edges) {
-    if (GATE_EDGE_TYPES.includes(edge.type)) {
-      const list = gateReverseAdj.get(edge.target);
-      if (list && !list.includes(edge.source)) list.push(edge.source);
-    }
+    if (!GATE_EDGE_TYPES.includes(edge.type)) continue;
+    const ids = incoming.get(edge.target);
+    if (ids) ids.add(edge.source);
+    else incoming.set(edge.target, new Set([edge.source]));
   }
-  return gateReverseAdj;
+  const result = new Map<string, string[]>();
+  for (const { id } of nodes) result.set(id, Array.from(incoming.get(id) ?? []));
+  return result;
 }
 
 function payloadIntegrity(value: {
@@ -528,38 +528,16 @@ function loadDiskCache(rootDir: string): MemCacheEntry | null {
   if (!fs.existsSync(cacheFile)) return null;
   const before = captureSourceSnapshot(rootDir);
   if (before === null) return null;
-  let data: Record<string, unknown>;
+  let data: unknown;
   try {
-    data = JSON.parse(fs.readFileSync(cacheFile, "utf-8")) as Record<string, unknown>;
+    data = JSON.parse(fs.readFileSync(cacheFile, "utf-8"));
   } catch {
     return null; // 缓存损坏 → 回源
   }
   const after = captureSourceSnapshot(rootDir);
   if (after === null || !sameSourceSnapshot(before, after)) return null;
-  if (!Array.isArray(data.nodes) || !Array.isArray(data.edges)) return null;
-
-  const hasGenerationMetadata =
-    data.index_version !== undefined ||
-    data.generation !== undefined ||
-    data.sources !== undefined;
-  if (!hasGenerationMetadata) {
-    // 0.9.6：没有源快照就无法证明旧缓存没有在 mtime 回拨后复活更新节点/边，
-    // 不能再用 cache mtime 猜新鲜度；回源后会写入带代际的 v2 缓存。
-    return null;
-  }
-  // 新格式必须同时具备版本、代际和完整源快照；不完整的临时/手写文件不得命中。
   if (!validIndexPayload(data, after)) return null;
-
-  const index = buildIndex(
-    {
-      nodes: data.nodes as NodeSchema[],
-      edges: data.edges as EdgeSchema[],
-      adjacency: data.adjacency,
-      reverseAdj: data.reverseAdj,
-      gateReverseAdj: data.gateReverseAdj,
-    },
-    after.generation,
-  );
+  const index = buildIndex(data, after.generation);
   indexSnapshots.set(index, after);
   return { snapshot: after, index };
 }

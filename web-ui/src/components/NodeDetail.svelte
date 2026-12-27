@@ -50,6 +50,7 @@
   }
 
   const node = $derived(graphState.selectedNode);
+  const nodesById = $derived(new Map(graphState.graph?.nodes.map((n) => [n.id, n])));
   // v0.5：知识顶点以文档形态呈现（context=边界/术语，adr=决策文档）
   const isContext = $derived(node?.type === "context");
   const isAdr = $derived(node?.type === "adr");
@@ -78,7 +79,7 @@
     const seen = new Set<string>();
     for (const e of g.edges) {
       if (e.type !== "decides") continue;
-      const src = g.nodes.find((x) => x.id === e.source);
+      const src = nodesById.get(e.source);
       if (!src || src.type !== "adr") continue;
       if ((e.target === node.id || (node.context && e.target === node.context)) && !seen.has(src.id)) {
         seen.add(src.id);
@@ -94,7 +95,7 @@
     if (!g || !node || node.type !== "adr") return [] as NodeSchema[];
     return g.edges
       .filter((e) => e.type === "decides" && e.source === node.id)
-      .map((e) => g.nodes.find((x) => x.id === e.target))
+      .map((e) => nodesById.get(e.target))
       .filter((x): x is NodeSchema => !!x);
   });
 
@@ -102,7 +103,7 @@
   const supersededBy = $derived.by(() => {
     const g = graphState.graph;
     if (!g || !node || node.type !== "adr" || !node.superseded_by) return null;
-    return g.nodes.find((x) => x.id === node.superseded_by) ?? null;
+    return nodesById.get(node.superseded_by) ?? null;
   });
 
   function jumpTo(target: NodeSchema) {

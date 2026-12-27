@@ -160,8 +160,10 @@ export function validateDomainRules(
     }
   }
 
+  const deciding = new Set<string>();
   // 4. relates 边任一端非 context 顶点 → error（relates 仅限 context↔context）
   for (const e of edges) {
+    if (e.type === EdgeType.Decides) deciding.add(e.source);
     if (e.type !== EdgeType.Relates) continue;
     for (const end of [e.source, e.target]) {
       if (!isContext(end)) {
@@ -176,8 +178,7 @@ export function validateDomainRules(
   // 5. 孤儿 ADR → warning（无 decides 出边 = 决策没有挂接到它管辖的对象，传播链断裂）
   for (const n of nodes) {
     if (n.type !== NodeType.Adr) continue;
-    const hasDecides = edges.some((e) => e.type === EdgeType.Decides && e.source === n.id);
-    if (!hasDecides) {
+    if (!deciding.has(n.id)) {
       issues.push({
         level: "warning",
         message: `ADR ${n.id} 是孤儿（无 decides 出边）——决策未挂接到它管辖的节点/context，superseded 时无法传播`,
@@ -226,31 +227,42 @@ export function governingAdrsFor(
   edges: EdgeSchema[],
   nodeId: string,
 ): GoverningAdrsResult {
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  const node = byId.get(nodeId);
-  if (!node) return { current: [], superseded: [] };
-  const targets = new Set<string>([nodeId]);
-  if (node.context) targets.add(node.context);
+  return buildAdrLookup(nodes, edges)(nodeId);
+}
 
-  const current: GoverningAdrRef[] = [];
-  const superseded: SupersededAdrRef[] = [];
-  const seen = new Set<string>();
+/** 每图建一次反向 decides 索引，查询只访问节点及其 context 的管辖来源。 */
+export function buildAdrLookup(nodes: NodeSchema[], edges: EdgeSchema[]) {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const sources = new Map<string, string[]>();
   for (const e of edges) {
-    if (e.type !== EdgeType.Decides || !targets.has(e.target)) continue;
-    if (seen.has(e.source)) continue;
-    seen.add(e.source);
-    const adr = byId.get(e.source);
-    if (!adr || adr.type !== NodeType.Adr) continue;
-    if (adr.status === AdrStatus.Superseded) {
-      superseded.push({ id: adr.id, title: adr.label, superseded_by: adr.superseded_by });
-    } else {
-      current.push({ id: adr.id, title: adr.label });
-    }
+    if (e.type !== EdgeType.Decides) continue;
+    const ids = sources.get(e.target);
+    if (ids) ids.push(e.source);
+    else sources.set(e.target, [e.source]);
   }
-  const byIdOrder = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
-  current.sort(byIdOrder);
-  superseded.sort(byIdOrder);
-  return { current, superseded };
+  return (nodeId: string): GoverningAdrsResult => {
+    const node = byId.get(nodeId);
+    if (!node) return { current: [], superseded: [] };
+    const current: GoverningAdrRef[] = [];
+    const superseded: SupersededAdrRef[] = [];
+    const ids = new Set(sources.get(nodeId));
+    if (node.context) {
+      for (const id of sources.get(node.context) ?? []) ids.add(id);
+    }
+    for (const id of ids) {
+      const adr = byId.get(id);
+      if (!adr || adr.type !== NodeType.Adr) continue;
+      if (adr.status === AdrStatus.Superseded) {
+        superseded.push({ id: adr.id, title: adr.label, superseded_by: adr.superseded_by });
+      } else {
+        current.push({ id: adr.id, title: adr.label });
+      }
+    }
+    const byIdOrder = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
+    current.sort(byIdOrder);
+    superseded.sort(byIdOrder);
+    return { current, superseded };
+  };
 }
 
 /**
@@ -262,11 +274,11 @@ export function adrFlagsFor(
   nodes: NodeSchema[],
   edges: EdgeSchema[],
 ): Map<string, string[]> {
-  const byId = new Map(nodes.map((n) => [n.id, n]));
   const supersededAdrs = nodes.filter(
     (n) => n.type === NodeType.Adr && n.status === AdrStatus.Superseded,
   );
   if (supersededAdrs.length === 0) return new Map();
+  const byId = new Map(nodes.map((n) => [n.id, n]));
   const supersededIds = new Set(supersededAdrs.map((n) => n.id));
 
   // context → 成员节点（decides 打在 context 上时传播给全体成员）

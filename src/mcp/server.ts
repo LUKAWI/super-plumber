@@ -33,6 +33,7 @@ import { readGraph } from "../core/parser.js";
 import { deleteNode, deleteEdge, updateGraph, rebuildGraphRefs, approveGraph, graduateFog } from "../core/parser.js";
 import { withGraphAmend, planAmendNudge } from "../core/amend.js";
 import {
+  type NextActionsResult,
   buildGraphIndex,
   computeNextActions,
   computeNextActionsAll,
@@ -48,7 +49,7 @@ import { allowedTransitionsFor, aggregateCheckpointStatus } from "../core/state-
 // arch-c3b：validate 编排单源（与 CLI validate 同一入口，渠道只做呈现）
 import { validateGraphDir } from "../core/validate.js";
 import { NODE_ID_RE, GRAPH_CLASSES } from "../core/schema.js";
-import { readEvents } from "../core/eventlog.js";
+import { readEventsWithTotal } from "../core/eventlog.js";
 import {
   createSnapshot,
   diffSnapshot,
@@ -247,6 +248,38 @@ function compactNextEntry<T extends { adr_flags?: string[]; review_flag?: string
 
 function compactNextList<T extends { adr_flags?: string[]; review_flag?: string }>(list: T[]): T[] {
   return list.map(compactNextEntry);
+}
+
+function compactNext(r: NextActionsResult, limit: number, assigned_to?: string) {
+  const cap = <T>(list: T[]): T[] => list.slice(0, limit);
+  const running = assigned_to
+    ? r.running.filter((n) => n.assigned_to === assigned_to)
+    : r.running;
+  const ids = assigned_to ? new Set(running.map((n) => n.id)) : undefined;
+  const stale = ids ? r.stale_running.filter((n) => ids.has(n.id)) : r.stale_running;
+  return {
+    ready: compactNextList(cap(r.ready)),
+    ready_eligible: compactNextList(cap(r.ready_eligible)),
+    blocked: cap(r.blocked),
+    running: compactNextList(cap(running)),
+    stale_running: cap(stale),
+    truncated: {
+      ready: r.ready.length > limit,
+      ready_eligible: r.ready_eligible.length > limit,
+      blocked: r.blocked.length > limit,
+      running: running.length > limit,
+      stale_running: stale.length > limit,
+    },
+    // F04（adr_0007）：雾区概要随调度结果透出（图无雾缺省；零门禁）
+    ...(r.fog !== undefined ? { fog: r.fog } : {}),
+    // v091（adr_0016）：雾/档矛盾 nudge 随调度结果透出（core 单源派生，MCP 面压缩）
+    ...(r.class_nudge !== undefined ? { class_nudge: compactNudge(r.class_nudge) } : {}),
+    // IL-025：雾可毕业 nudge 随调度结果透出（core 单源派生，MCP 面压缩）
+    ...(r.fog_graduation_nudge !== undefined
+      ? { fog_graduation_nudge: compactNudge(r.fog_graduation_nudge) }
+      : {}),
+    summary: r.summary,
+  };
 }
 
 /**
@@ -613,81 +646,16 @@ server.registerTool(
   },
   async ({ stale_ms, limit, assigned_to, all_graphs }) => {
     const gctx = await resolveGraphCtx();
+    const opts = stale_ms !== undefined ? { staleMs: stale_ms } : {};
     if (all_graphs) {
-      const graphs = computeNextActionsAll(gctx.wsRoot, {
-        ...(stale_ms !== undefined ? { staleMs: stale_ms } : {}),
-      }).map((r) => {
-        const cap = <T>(list: T[]): T[] => list.slice(0, limit);
-        const running = assigned_to
-          ? r.running.filter((n) => n.assigned_to === assigned_to)
-          : r.running;
-        const stale = assigned_to
-          ? r.stale_running.filter((n) => running.some((x) => x.id === n.id))
-          : r.stale_running;
-        return {
-          graph: r.graph,
-          label: r.label,
-          ready: compactNextList(cap(r.ready)),
-          ready_eligible: compactNextList(cap(r.ready_eligible)),
-          blocked: cap(r.blocked),
-          running: compactNextList(cap(running)),
-          stale_running: cap(stale),
-          truncated: {
-            ready: r.ready.length > limit,
-            ready_eligible: r.ready_eligible.length > limit,
-            blocked: r.blocked.length > limit,
-            running: running.length > limit,
-            stale_running: stale.length > limit,
-          },
-          ...(r.fog !== undefined ? { fog: r.fog } : {}),
-          ...(r.class_nudge !== undefined ? { class_nudge: compactNudge(r.class_nudge) } : {}),
-          ...(r.fog_graduation_nudge !== undefined
-            ? { fog_graduation_nudge: compactNudge(r.fog_graduation_nudge) }
-            : {}),
-          summary: r.summary,
-        };
-      });
+      const graphs = computeNextActionsAll(gctx.wsRoot, opts).map((r) => ({
+        graph: r.graph,
+        label: r.label,
+        ...compactNext(r, limit, assigned_to),
+      }));
       return jsonText({ current: gctx.name, graphs });
     }
-
-    const rootDir = gctx.dir;
-    // F07：stale_ms 未显式给出时不透传（undefined）——core 缺省基线生效，
-    // requires_human 节点享有人类节奏的放大阈值；显式传值则对全部节点生效
-    const r = computeNextActions(rootDir, {
-      ...(stale_ms !== undefined ? { staleMs: stale_ms } : {}),
-    });
-    const cap = <T>(list: T[]): T[] => list.slice(0, limit);
-    const running = assigned_to
-      ? r.running.filter((n) => n.assigned_to === assigned_to)
-      : r.running;
-    const stale = assigned_to
-      ? r.stale_running.filter((n) =>
-          running.some((x) => x.id === n.id),
-        )
-      : r.stale_running;
-    return jsonGraph(gctx, {
-      ready: compactNextList(cap(r.ready)),
-      ready_eligible: compactNextList(cap(r.ready_eligible)),
-      blocked: cap(r.blocked),
-      running: compactNextList(cap(running)),
-      stale_running: cap(stale),
-      truncated: {
-        ready: r.ready.length > limit,
-        ready_eligible: r.ready_eligible.length > limit,
-        blocked: r.blocked.length > limit,
-        running: running.length > limit,
-        stale_running: stale.length > limit,
-      },
-      // F04（adr_0007）：雾区概要随调度结果透出（图无雾缺省；零门禁）
-      ...(r.fog !== undefined ? { fog: r.fog } : {}),
-      // v091（adr_0016）：雾/档矛盾 nudge 随调度结果透出（core 单源派生，MCP 面压缩）
-      ...(r.class_nudge !== undefined ? { class_nudge: compactNudge(r.class_nudge) } : {}),
-      // IL-025：雾可毕业 nudge 随调度结果透出（core 单源派生，MCP 面压缩）
-      ...(r.fog_graduation_nudge !== undefined
-        ? { fog_graduation_nudge: compactNudge(r.fog_graduation_nudge) }
-        : {}),
-      summary: r.summary,
-    });
+    return jsonGraph(gctx, compactNext(computeNextActions(gctx.dir, opts), limit, assigned_to));
   },
 );
 
@@ -752,25 +720,28 @@ server.registerTool(
     if (!index.adjacency.has(node_id)) {
       throw new Error(`Node ${node_id} not found`);
     }
-    const visited = new Set<string>();
+    // DFS 首次到达可能走了远路。更短路径须重新展开，否则会漏掉深度内的节点。
+    const depths = new Map<string, number>();
+    const beyondDepth = new Set<string>();
     const result: string[] = [];
     // IL-003：深度截断与节点数截断分开记账——此前深度截断被静默吞掉，
     // truncated 只看节点数上限，深链图丢失整段下游还虚报 truncated:false
-    let truncatedByDepth = false;
     let truncatedByNodes = false;
 
     function dfs(nodeId: string, depth: number) {
-      if (visited.has(nodeId)) return;
+      const previous = depths.get(nodeId);
+      if (previous !== undefined && previous <= depth) return;
       if (depth > max_depth) {
-        truncatedByDepth = true;
+        beyondDepth.add(nodeId);
         return;
       }
-      if (result.length >= max_nodes) {
+      if (previous === undefined && result.length >= max_nodes) {
         truncatedByNodes = true;
         return;
       }
-      visited.add(nodeId);
-      result.push(nodeId);
+      depths.set(nodeId, depth);
+      beyondDepth.delete(nodeId);
+      if (previous === undefined) result.push(nodeId);
       if (direction === "downstream" || direction === "both") {
         for (const neighbor of index.adjacency.get(nodeId) ?? []) {
           dfs(neighbor, depth + 1);
@@ -783,6 +754,7 @@ server.registerTool(
       }
     }
     dfs(node_id, 0);
+    const truncatedByDepth = beyondDepth.size > 0;
     return jsonGraph(gctx, {
       nodes: result,
       truncated: truncatedByDepth || truncatedByNodes,
@@ -875,25 +847,19 @@ server.registerTool(
   "graph_events",
   {
     description:
-      "读取 events.jsonl 审计日志，支持 node/kind/last 过滤；返回 total、count、events。",
+      "读取 events.jsonl 审计日志，支持 node/kind/actor/edge/last 过滤；返回 total、count、events。",
     inputSchema: {
       node: entityIdSchema("节点").optional().describe("按节点 id 过滤"),
       kind: z.string().optional().describe("按事件类型过滤（如 force_override / attempts_reset / node_status）"),
+      actor: z.string().optional().describe("按事件 actor 精确匹配"),
+      edge: entityIdSchema("边").optional().describe("按边 id 过滤"),
       last: z.number().int().min(1).max(1000).optional().describe("只取最近 N 条"),
     },
   },
-  async ({ node, kind, last }) => {
+  async (filter) => {
     const gctx = await resolveGraphCtx();
-    const events = readEvents(gctx.dir, {
-      ...(node !== undefined ? { node } : {}),
-      ...(kind !== undefined ? { kind } : {}),
-    });
-    const sliced = last !== undefined ? events.slice(-last) : events;
-    return jsonGraph(gctx, {
-      total: events.length,
-      count: sliced.length,
-      events: sliced,
-    });
+    const { total, events } = readEventsWithTotal(gctx.dir, filter);
+    return jsonGraph(gctx, { total, count: events.length, events });
   },
 );
 
